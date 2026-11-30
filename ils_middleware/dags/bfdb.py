@@ -4,7 +4,7 @@ import logging
 import pathlib
 
 import pendulum
-from airflow.sdk import dag, task
+from airflow.sdk import Variable, dag, task
 
 from ils_middleware.tasks.bfdb_activity_streams import (
     ACTIVITY_STREAM_FEEDS,
@@ -26,10 +26,12 @@ logger = logging.getLogger(__name__)
 
 BFDB_AGENT_USER_UID = "BFDB Agent"
 
+schedule = Variable.get("bcdb_schedule", default=None) or None
 
-# schedule="0 0 * * *",
+
 @dag(
-    schedule=None,
+    schedule=schedule,
+    is_paused_upon_creation=True,
     start_date=pendulum.datetime(2026, 9, 11, tz="America/New_York"),
     catchup=False,
     max_active_runs=1,

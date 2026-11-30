@@ -1,19 +1,21 @@
 """Publish Blue Core activity streams as static nginx files."""
 
 import os
-from datetime import datetime
 
-from airflow.sdk import dag, task
+import pendulum
+from airflow.sdk import Variable, dag, task
 
 from ils_middleware.tasks.bcdb_activity_streams import generate_feeds
 from ils_middleware.tasks.bluecore import get_bluecore_db
 
+schedule = Variable.get("bcdb_schedule", default=None) or None
+
 
 # scheduled 2 hours after bfdb dag starts
-# schedule="0 2 * * *",
 @dag(
-    schedule=None,
-    start_date=datetime(2026, 9, 15),
+    schedule=schedule,
+    is_paused_upon_creation=True,
+    start_date=pendulum.datetime(2026, 9, 15, tz="America/New_York"),
     catchup=False,
     max_active_runs=1,
     tags=["bcdb", "activity-streams"],
