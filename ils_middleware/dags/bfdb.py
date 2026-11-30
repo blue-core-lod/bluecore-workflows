@@ -1,10 +1,11 @@
 """BFDB activity streams consumer DAG."""
 
 import logging
+import os
 import pathlib
 
 import pendulum
-from airflow.sdk import Variable, dag, task
+from airflow.sdk import dag, task
 
 from ils_middleware.tasks.bfdb_activity_streams import (
     ACTIVITY_STREAM_FEEDS,
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 BFDB_AGENT_USER_UID = "BFDB Agent"
 
-schedule = Variable.get("bcdb_schedule", default=None) or None
+schedule = os.environ.get("AIRFLOW_VAR_BCDB_SCHEDULE") or None
 
 
 @dag(

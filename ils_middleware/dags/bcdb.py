@@ -3,15 +3,15 @@
 import os
 
 import pendulum
-from airflow.sdk import Variable, dag, task
+from airflow.sdk import dag, task
 
 from ils_middleware.tasks.bcdb_activity_streams import generate_feeds
 from ils_middleware.tasks.bluecore import get_bluecore_db
 
-schedule = Variable.get("bcdb_schedule", default=None) or None
+schedule = os.environ.get("AIRFLOW_VAR_BCDB_SCHEDULE") or None
 
 
-# scheduled 2 hours after bfdb dag starts
+# should be scheduled some time after bfdb dag starts (e.g., 2 hours later)
 @dag(
     schedule=schedule,
     is_paused_upon_creation=True,
