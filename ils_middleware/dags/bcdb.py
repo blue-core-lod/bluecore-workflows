@@ -10,8 +10,9 @@ from ils_middleware.tasks.bluecore import get_bluecore_db
 
 
 # scheduled 2 hours after bfdb dag starts
+# schedule="0 2 * * *",
 @dag(
-    schedule="0 2 * * *",
+    schedule=None,
     start_date=datetime(2026, 9, 15),
     catchup=False,
     max_active_runs=1,
