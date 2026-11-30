@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 BFDB_AGENT_USER_UID = "BFDB Agent"
 
-schedule = os.environ.get("AIRFLOW_VAR_BCDB_SCHEDULE") or None
+schedule = os.environ.get("AIRFLOW_VAR_BFDB_SCHEDULE") or None
 
 
 @dag(
