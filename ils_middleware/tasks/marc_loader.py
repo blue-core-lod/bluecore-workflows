@@ -25,7 +25,8 @@ import io
 import logging
 import os
 import pathlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -55,16 +56,15 @@ logger = logging.getLogger(__name__)
 URN_PREFIX = "urn:x-marc-bibframe:"
 BF = Namespace("http://id.loc.gov/ontologies/bibframe/")
 
-# The Toolbox batches records in thousands (graph-toolbox#46), and a batch is
-# what one mapped task loads.
-MAX_BATCH_SIZE = 1000
-
 # What to do with a record whose Work or Instance is already in Blue Core.
 SUPPORTED_POLICIES = frozenset({"skip_report", "create_new"})
 UNSUPPORTED_POLICIES = frozenset({"replace", "export_only"})
 
-# Most errors a batch hands back through XCom. Every one is in import.csv.
+# Most errors the run's summary lists. Every one is in import.csv.
 MAX_REPORTED_ERRORS = 100
+
+# How often a load logs how far it has got.
+PROGRESS_EVERY = 1000
 
 IMPORT_COLUMNS = [
     "record",
@@ -95,6 +95,9 @@ def check_conf(conf: dict[str, Any]) -> dict[str, Any]:
     The run's options with their defaults, or MarcLoaderError for a run that
     can't do what it asks. Checked before any record is read, so a bad option
     fails the run rather than part of it.
+
+    The Toolbox also sends batch_size, which is ignored: a run loads its
+    records one after another, in one task.
     """
     marc_file = conf.get("marc_file") or ""
     if not marc_file:
@@ -108,20 +111,12 @@ def check_conf(conf: dict[str, Any]) -> dict[str, Any]:
     if conf.get("export_to_lsp"):
         raise MarcLoaderError("export_to_lsp is not supported yet")
 
-    batch_size = conf.get("batch_size")
-    batch_size = MAX_BATCH_SIZE if batch_size is None else int(batch_size)
-    if not 1 <= batch_size <= MAX_BATCH_SIZE:
-        raise MarcLoaderError(
-            f"batch_size must be between 1 and {MAX_BATCH_SIZE}, got {batch_size}"
-        )
-
     return {
         "marc_file": marc_file,
         "org_code": (conf.get("org_code") or "").strip() or None,
         "duplicate_policy": policy,
         "duplicate_report": bool(conf.get("duplicate_report", False)),
         "dry_run": bool(conf.get("dry_run", True)),
-        "batch_size": batch_size,
         "user_uid": conf.get("user_uid"),
     }
 
@@ -215,20 +210,16 @@ def _xml_records(path: str) -> Iterator[bytes]:
 
 
 def iter_records(
-    path: str, start: int = 0, stop: int | None = None
+    path: str,
 ) -> Iterator[tuple[int, pymarc.Record | None, str | None]]:
     """
-    (index, record, error) for each record from start up to stop. A record
-    that can't be parsed comes back as None with the error, so one bad record
-    fails on its own. Records before start are skipped without parsing them.
+    (index, record, error) for each record in the file. A record that can't be
+    parsed comes back as None with the error, so one bad record fails on its
+    own.
     """
     xml = _is_marcxml(path)
     raws = _xml_records(path) if xml else _raw_records(path)
     for index, raw in enumerate(raws):
-        if index < start:
-            continue
-        if stop is not None and index >= stop:
-            break
         try:
             if xml:
                 record = pymarc.parse_xml_to_array(io.BytesIO(raw))[0]
@@ -240,72 +231,33 @@ def iter_records(
         yield index, record, None
 
 
-def scan(path: str, org_code: str | None, batch_size: int) -> dict[str, Any]:
+def scan(path: str) -> int:
     """
-    Read the whole file once before loading it: count its records, split them
-    into batches, and find records that share an organization and 001.
-
-    Only the first of those can load. Two of them in different batches would
-    both find nothing in Blue Core and both insert, so each later copy is
-    failed in its batch, naming the record it repeats. A batch's duplicates map
-    a record's index to the first copy's, with string keys as they come back
-    from XCom.
+    Read the whole file once before loading it, and count its records, so a
+    file that isn't MARC fails the run before any record is loaded.
     """
     if not os.path.isfile(path):
         raise MarcLoaderError(f"{path} not found")
 
     count = readable = 0
-    first: dict[tuple[str, str], int] = {}
-    duplicates: dict[int, int] = {}
     try:
-        for index, record, _ in iter_records(path):
+        for _, record, _ in iter_records(path):
             count += 1
-            if record is None:
-                continue
-            readable += 1
-            org, control_number = record_identity(record, org_code)
-            if org and control_number:
-                seen = first.setdefault((org, control_number), index)
-                if seen != index:
-                    duplicates[index] = seen
+            readable += record is not None
     except etree.XMLSyntaxError as error:
         raise MarcLoaderError(f"{path} is not readable MARC XML: {error}") from None
 
     # A file that isn't MARC at all reads as unparseable "records".
     if readable == 0:
         raise MarcLoaderError(f"{path} has no MARC records")
-
-    batches = []
-    for start in range(0, count, batch_size):
-        stop = min(start + batch_size, count)
-        # Each batch gets the repeats in its own range: the key is the index of
-        # a repeat, which the batch fails, and the value the index of the
-        # record it repeats, which the error names. The keys are strings
-        # because a batch goes through XCom as JSON, where they would become
-        # strings anyway, so the batch looks them up with str(index).
-        batches.append(
-            {
-                "start": start,
-                "stop": stop,
-                "duplicates": {
-                    str(index): seen
-                    for index, seen in duplicates.items()
-                    if start <= index < stop
-                },
-            }
-        )
-    logger.info(
-        f"{count:,} records in {len(batches):,} batches, "
-        f"{len(duplicates):,} repeated in the file"
-    )
-    return {"count": count, "batches": batches}
+    return count
 
 
 # --- loading ------------------------------------------------------------------
 
 
 def new_report(dry_run: bool) -> dict[str, Any]:
-    """An empty batch report, so every caller agrees on its shape."""
+    """An empty load report, so every caller agrees on its shape."""
     return {
         "dry_run": dry_run,
         "processed": 0,
@@ -381,31 +333,55 @@ def _resolve(plan: SavePlan, session_maker: sessionmaker) -> Resolution:
 
 
 @dataclass
-class _Parts:
-    """Where a batch writes its rows of import.csv and duplicates.csv."""
+class _Reports:
+    """Where a load writes its rows: import.csv, and duplicates.csv if asked."""
 
     imports: csv.DictWriter
-    duplicates: csv.DictWriter
+    duplicates: csv.DictWriter | None
+
+
+@contextmanager
+def _report_files(run_dir: pathlib.Path, duplicate_report: bool) -> Iterator[_Reports]:
+    """
+    Open import.csv, and duplicates.csv when asked for, each as name.csv.partial
+    renamed into place at the end, so the Toolbox never serves half of one. A
+    load that raises still renames them, with the rows it got to.
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    names = ["import", "duplicates"] if duplicate_report else ["import"]
+    with ExitStack() as stack:
+        writers = {}
+        for name in names:
+            partial = run_dir / f"{name}.csv.partial"
+            # the stack unwinds in reverse: the file closes, then is renamed
+            stack.callback(partial.replace, run_dir / f"{name}.csv")
+            fh = stack.enter_context(open(partial, "w", newline=""))
+            writers[name] = csv.DictWriter(fh, fieldnames=IMPORT_COLUMNS)
+            writers[name].writeheader()
+        yield _Reports(writers["import"], writers.get("duplicates"))
 
 
 def load_records(
     bluecore_db: str,
     path: str,
-    batch: dict[str, Any],
+    *,
     conf: dict[str, Any],
     run_id: str,
-    part_dir: pathlib.Path,
-    map_index: int,
+    run_dir: pathlib.Path,
 ) -> dict[str, Any]:
     """
-    Load the batch's records, one at a time, and return a count of what
-    happened. Each record's row goes to this batch's part of import.csv, and
-    each record found in Blue Core to its part of duplicates.csv, which the
-    report keeps only when asked for. A record that fails is reported and the
-    batch carries on.
+    Load the file's records, one at a time, and return a count of what
+    happened. Each record's row goes to import.csv in run_dir, and each record
+    found in Blue Core to duplicates.csv, when asked for. A record that fails
+    is reported and the load carries on.
 
-    Each record commits on its own, so a run that is cancelled or dies keeps
-    the records it saved, and its report says which they were.
+    Records load in the file's order, so a record repeated in the file finds
+    the copy saved before it, as a reload would. A dry run saves nothing, so
+    it reports both copies as would create.
+
+    Each record commits on its own, so a run that is cancelled keeps the
+    records it saved. Airflow kills a cancelled task without unwinding it,
+    so the rows it got to are left in import.csv.partial.
     """
     dry_run = conf["dry_run"]
     report = new_report(dry_run)
@@ -417,19 +393,9 @@ def load_records(
     bc_url = os.environ.get("AIRFLOW_VAR_BLUECORE_URL", "https://bcld.info")
     namespace = Namespace(bc_url if bc_url.endswith("/") else f"{bc_url}/")
     session_maker = sessionmaker(bind=get_engine(bluecore_db))
-    duplicates = batch.get("duplicates") or {}
 
-    part_dir.mkdir(parents=True, exist_ok=True)
-    # "w", so a retried batch replaces its rows rather than repeating them
-    with (
-        open(part_dir / f"import-{map_index:05d}.csv", "w", newline="") as imports,
-        open(part_dir / f"duplicates-{map_index:05d}.csv", "w", newline="") as matches,
-    ):
-        parts = _Parts(
-            csv.DictWriter(imports, fieldnames=IMPORT_COLUMNS),
-            csv.DictWriter(matches, fieldnames=IMPORT_COLUMNS),
-        )
-        for index, record, error in iter_records(path, batch["start"], batch["stop"]):
+    with _report_files(run_dir, conf["duplicate_report"]) as reports:
+        for index, record, error in iter_records(path):
             report["processed"] += 1
             row = {column: "" for column in IMPORT_COLUMNS} | {"record": index + 1}
             try:
@@ -440,17 +406,16 @@ def load_records(
                     index,
                     row,
                     report,
-                    parts,
+                    reports,
                     conf=conf,
                     run_id=run_id,
-                    repeats=duplicates.get(str(index)),
                     namespace=namespace,
                     session_maker=session_maker,
                 )
             # Converting and saving a record can raise from lxml, pyld,
             # bluecore-models and SQLAlchemy; any of them fails just this
             # record, which is reported, and the run fails at the end.
-            except Exception as error:  # noqa: BLE001 -- one bad record shouldn't abort the batch
+            except Exception as error:  # noqa: BLE001 -- one bad record shouldn't abort the load
                 logger.error(f"record {index + 1} of {path}: {error}")
                 report["failed"] += 1
                 row["status"] = "failed"
@@ -459,7 +424,9 @@ def load_records(
                     report["errors"].append(
                         {"record": index + 1, "001": row["001"], "error": str(error)}
                     )
-            parts.imports.writerow(row)
+            reports.imports.writerow(row)
+            if report["processed"] % PROGRESS_EVERY == 0:
+                logger.info(f"{report['processed']:,} records read")
 
     logger.info(
         f"{'previewed' if dry_run else 'loaded'} {report['processed']:,} records: "
@@ -474,22 +441,18 @@ def _load_record(
     index: int,
     row: dict[str, Any],
     report: dict[str, Any],
-    parts: _Parts,
+    reports: _Reports,
     *,
     conf: dict[str, Any],
     run_id: str,
-    repeats: int | None,
     namespace: Namespace,
     session_maker: sessionmaker,
 ) -> None:
-    """Load one record, filling in its row and the batch's counts."""
+    """Load one record, filling in its row and the load's counts."""
     org, control_number = record_identity(record, conf["org_code"])
     row.update(
         {"001": control_number or "", "003": org or "", "title": record.title or ""}
     )
-
-    if repeats is not None:
-        raise MarcLoaderError(f"same 003 and 001 as record {repeats + 1} in this file")
 
     base, stable = urn_base(org, control_number, run_id, index)
     source = f"{conf['marc_file']}#{index + 1}"
@@ -499,22 +462,23 @@ def _load_record(
     notes = []
 
     # Matching is by derivedFrom only: the record's URN, found by resolving.
-    # Matching by identifier (ISBN, ISSN, LCCN: #98) belongs here, beside it,
+    # Matching by identifier (#98's criteria) belongs here, beside it,
     # as a lookup of the graph's identifiers. A record matching more than one
     # resource should fail whatever the policy, as graph-toolbox#46 says, and
     # an identifier match has no URN in common with the record, so replace
     # will need bluecore-models to save onto the matched resource.
     if _matched(resolution):
-        parts.duplicates.writerow(
-            row
-            | {
-                "status": "matched",
-                "work": _uris(resolution, Kind.WORK, stored_only=True),
-                "instance": _uris(resolution, Kind.INSTANCE, stored_only=True),
-                "source_uri": _record_uri(graph, base),
-                "note": conf["duplicate_policy"],
-            }
-        )
+        if reports.duplicates is not None:
+            reports.duplicates.writerow(
+                row
+                | {
+                    "status": "matched",
+                    "work": _uris(resolution, Kind.WORK, stored_only=True),
+                    "instance": _uris(resolution, Kind.INSTANCE, stored_only=True),
+                    "source_uri": _record_uri(graph, base),
+                    "note": conf["duplicate_policy"],
+                }
+            )
         if conf["duplicate_policy"] == "skip_report":
             report["skipped"] += 1
             row.update(
@@ -559,49 +523,6 @@ def _load_record(
 
 
 # --- reporting ----------------------------------------------------------------
-
-
-def parts_dir(run_dir: pathlib.Path) -> pathlib.Path:
-    """
-    Where the batches write their parts of the reports. The parts are kept:
-    when a batch is cleared and run again in the Airflow UI, it rewrites its
-    own part, and the report is joined again from all of them.
-    """
-    return run_dir / "parts"
-
-
-def merge_parts(run_dir: pathlib.Path, name: str) -> pathlib.Path:
-    """
-    Join the batches' parts of name.csv into one file with a header, in record
-    order (parts are numbered by batch, and batches follow the file). The file
-    is replaced whole, so the Toolbox never serves half of one.
-    """
-    path = run_dir / f"{name}.csv"
-    partial = run_dir / f"{name}.csv.partial"
-    with open(partial, "w", newline="") as out:
-        csv.writer(out).writerow(IMPORT_COLUMNS)
-        for part in sorted(parts_dir(run_dir).glob(f"{name}-*.csv")):
-            with open(part, newline="") as fh:
-                out.write(fh.read())
-    partial.replace(path)
-    return path
-
-
-def merge_reports(
-    reports: Sequence[dict[str, Any] | None], dry_run: bool
-) -> dict[str, Any]:
-    """
-    Combine the batches' reports. dry_run comes from the run's options, not
-    the reports, which there may be none of when every batch died.
-    """
-    merged = new_report(dry_run)
-    for report in filter(None, reports):
-        for key, value in report.items():
-            if key == "errors":
-                merged["errors"].extend(value)
-            elif key != "dry_run":
-                merged[key] += value
-    return merged
 
 
 def summarize(report: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

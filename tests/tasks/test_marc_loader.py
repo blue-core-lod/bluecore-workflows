@@ -20,8 +20,6 @@ from ils_middleware.tasks.marc_loader import (
     check_conf,
     iter_records,
     load_records,
-    merge_parts,
-    merge_reports,
     record_identity,
     scan,
     urn_base,
@@ -113,7 +111,6 @@ def test_check_conf_defaults():
     assert checked["dry_run"] is True
     assert checked["duplicate_policy"] == "skip_report"
     assert checked["duplicate_report"] is False
-    assert checked["batch_size"] == 1000
 
 
 def test_check_conf_needs_a_file():
@@ -135,12 +132,6 @@ def test_check_conf_refuses_an_unknown_policy():
 def test_check_conf_refuses_export_to_lsp():
     with pytest.raises(MarcLoaderError, match="export_to_lsp"):
         check_conf(conf(export_to_lsp=True))
-
-
-@pytest.mark.parametrize("size", [0, 1001])
-def test_check_conf_limits_batch_size(size):
-    with pytest.raises(MarcLoaderError, match="batch_size"):
-        check_conf(conf(batch_size=size))
 
 
 # --- identity -----------------------------------------------------------------
@@ -177,12 +168,12 @@ def test_urn_base_is_per_load_without_a_stable_identity(org, control):
 # --- reading files ------------------------------------------------------------
 
 
-def test_iter_records_reads_a_range(marc_file):
-    path = marc_file([record(str(n), "DLC") for n in range(5)])
+def test_iter_records(marc_file):
+    path = marc_file([record(str(n), "DLC") for n in range(3)])
 
-    read = [(index, rec["001"].data) for index, rec, _ in iter_records(path, 1, 3)]
+    read = [(index, rec["001"].data) for index, rec, _ in iter_records(path)]
 
-    assert read == [(1, "1"), (2, "2")]
+    assert read == [(0, "0"), (1, "1"), (2, "2")]
 
 
 @pytest.mark.parametrize("trailer", [b"\r\n", b"\x1a", b"\r\n\x1a", b" \n"])
@@ -225,18 +216,9 @@ def test_iter_records_reports_a_bad_binary_record(tmp_path):
 
 
 def test_scan(marc_file):
-    path = marc_file(
-        [record("1", "DLC"), record("2", "DLC"), record("1", "DLC"), record()]
-    )
+    path = marc_file([record("1", "DLC"), record("2", "DLC"), record()])
 
-    scanned = scan(path, org_code=None, batch_size=2)
-
-    assert scanned["count"] == 4
-    # the second copy of DLC 1 can't load alongside the first
-    assert scanned["batches"] == [
-        {"start": 0, "stop": 2, "duplicates": {}},
-        {"start": 2, "stop": 4, "duplicates": {"2": 0}},
-    ]
+    assert scan(path) == 3
 
 
 def test_scan_refuses_a_file_that_isnt_marc(tmp_path):
@@ -244,7 +226,7 @@ def test_scan_refuses_a_file_that_isnt_marc(tmp_path):
     path.write_text("uri\nhttps://bcld.info/works/1\n")
 
     with pytest.raises(MarcLoaderError, match="no MARC records"):
-        scan(str(path), org_code=None, batch_size=10)
+        scan(str(path))
 
 
 def test_scan_refuses_malformed_marcxml(tmp_path):
@@ -253,12 +235,12 @@ def test_scan_refuses_malformed_marcxml(tmp_path):
     path.write_bytes(path.read_bytes().replace(b"</collection>", b"<collection>"))
 
     with pytest.raises(MarcLoaderError, match="not readable MARC XML"):
-        scan(str(path), org_code=None, batch_size=10)
+        scan(str(path))
 
 
 def test_scan_refuses_a_missing_file(tmp_path):
     with pytest.raises(MarcLoaderError, match="not found"):
-        scan(str(tmp_path / "nope.mrc"), org_code=None, batch_size=10)
+        scan(str(tmp_path / "nope.mrc"))
 
 
 # --- loading ------------------------------------------------------------------
@@ -329,22 +311,21 @@ def plans(mocker):
     return state
 
 
-def load(path, part_dir, batch=None, **overrides):
-    batch = batch or {"start": 0, "stop": 100, "duplicates": {}}
+def load(path, run_dir, **overrides):
     return load_records(
         "postgresql://db",
         path,
-        batch,
         conf=check_conf(conf(marc_file=path) | overrides),
         run_id=RUN_ID,
-        part_dir=part_dir,
-        map_index=0,
+        run_dir=run_dir,
     )
 
 
-def rows(part_dir, name="import"):
-    with open(part_dir / f"{name}-00000.csv", newline="") as fh:
-        return list(csv.DictReader(fh, fieldnames=IMPORT_COLUMNS))
+def rows(run_dir, name="import"):
+    with open(run_dir / f"{name}.csv", newline="") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == IMPORT_COLUMNS
+        return list(reader)
 
 
 def subjects(graph):
@@ -408,17 +389,15 @@ def test_load_records_skips_a_match(marc_file, plans, tmp_path):
     assert duplicate["001"] == "92005291"
 
 
-def test_load_records_records_matches_for_the_report_to_keep(
+def test_load_records_writes_no_duplicate_report_unless_asked(
     marc_file, plans, tmp_path
 ):
-    """The report task keeps the duplicates part only when asked for."""
-    path = marc_file([record("92005291", "DLC"), record("2", "DLC")])
+    path = marc_file([record("92005291", "DLC")])
     plans.resolved = [(Action.KEEP, Action.KEEP)]
 
-    load(path, tmp_path)
+    load(path, tmp_path / "run")
 
-    [duplicate] = rows(tmp_path, "duplicates")
-    assert duplicate["001"] == "92005291"
+    assert [p.name for p in (tmp_path / "run").iterdir()] == ["import.csv"]
 
 
 def test_load_records_create_new_gives_a_match_a_new_identity(
@@ -455,18 +434,6 @@ def test_load_records_flags_a_record_without_an_001(marc_file, plans, tmp_path):
     assert "reload" in row["note"]
 
 
-def test_load_records_fails_an_in_file_duplicate(marc_file, plans, tmp_path):
-    path = marc_file([record("1", "DLC"), record("1", "DLC")])
-
-    report = load(path, tmp_path, batch={"start": 0, "stop": 2, "duplicates": {"1": 0}})
-
-    assert report["failed"] == 1
-    assert len(plans.graphs) == 1
-    failed = rows(tmp_path)[1]
-    assert failed["status"] == "failed"
-    assert "record 1" in failed["note"]
-
-
 def test_load_records_fails_an_unreadable_record(plans, tmp_path):
     path = tmp_path / "records.mrc"
     path.write_bytes(b"garbage\x1d" + record("2", "DLC").as_marc())
@@ -496,61 +463,39 @@ def test_load_records_carries_on_after_a_bad_record(marc_file, plans, tmp_path, 
     assert report["errors"] == [{"record": 1, "001": "1", "error": "boom"}]
 
 
+def test_load_records_logs_progress(marc_file, plans, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(marc_loader, "PROGRESS_EVERY", 2)
+    path = marc_file([record(str(n), "DLC") for n in range(3)])
+
+    with caplog.at_level("INFO", logger=marc_loader.__name__):
+        load(path, tmp_path)
+
+    assert "2 records read" in caplog.messages
+    assert "3 records read" not in caplog.messages
+
+
+def test_load_records_keeps_its_rows_when_it_dies(marc_file, plans, tmp_path, mocker):
+    path = marc_file([record("1", "DLC"), record("2", "DLC")])
+    read = iter_records(path)
+
+    def dies(path):
+        yield next(read)
+        raise OSError("disk gone")
+
+    mocker.patch("ils_middleware.tasks.marc_loader.iter_records", side_effect=dies)
+
+    with pytest.raises(OSError):
+        load(path, tmp_path, duplicate_report=True)
+
+    [row] = rows(tmp_path)
+    assert row["001"] == "1"
+    assert rows(tmp_path, "duplicates") == []
+    assert not list(tmp_path.glob("*.partial"))
+
+
 def test_load_records_attributes_versions(marc_file, plans, tmp_path):
     path = marc_file([record("1", "DLC")])
 
     load(path, tmp_path, dry_run=False)
 
     assert marc_loader.CURRENT_USER_ID.get() == "uid-1"
-
-
-# --- reporting ----------------------------------------------------------------
-
-
-def test_merge_parts(tmp_path):
-    parts = marc_loader.parts_dir(tmp_path)
-    parts.mkdir()
-    (parts / "import-00001.csv").write_text("b\n")
-    (parts / "import-00000.csv").write_text("a\n")
-
-    path = merge_parts(tmp_path, "import")
-
-    assert path == tmp_path / "import.csv"
-    lines = path.read_text().splitlines()
-    assert lines[0] == ",".join(IMPORT_COLUMNS)
-    assert lines[1:] == ["a", "b"]
-    # kept, so a batch run again can rewrite its own and the report rejoin them
-    assert len(list(parts.glob("import-*.csv"))) == 2
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["import.csv", "parts"]
-
-
-def test_merge_parts_again_takes_a_rewritten_part(tmp_path):
-    parts = marc_loader.parts_dir(tmp_path)
-    parts.mkdir()
-    (parts / "import-00000.csv").write_text("a\n")
-    (parts / "import-00001.csv").write_text("b failed\n")
-    merge_parts(tmp_path, "import")
-
-    (parts / "import-00001.csv").write_text("b\n")
-    path = merge_parts(tmp_path, "import")
-
-    assert path.read_text().splitlines()[1:] == ["a", "b"]
-
-
-def test_merge_reports_skips_missing_batches():
-    one = marc_loader.new_report(dry_run=False) | {"processed": 2, "created": 2}
-    two = marc_loader.new_report(dry_run=False) | {
-        "processed": 1,
-        "failed": 1,
-        "errors": [{"record": 3, "001": "x", "error": "boom"}],
-    }
-
-    merged = merge_reports([one, None, two], dry_run=False)
-
-    assert merged["processed"] == 3
-    assert merged["created"] == 2
-    assert merged["errors"] == [{"record": 3, "001": "x", "error": "boom"}]
-
-
-def test_merge_reports_keeps_the_mode_when_every_batch_died():
-    assert marc_loader.merge_reports([], dry_run=False)["dry_run"] is False

@@ -7,16 +7,7 @@ from airflow.exceptions import AirflowException
 from airflow.sdk import Param, dag, get_current_context, task
 
 from ils_middleware.tasks.bluecore import get_bluecore_db
-from ils_middleware.tasks.marc_loader import (
-    MAX_BATCH_SIZE,
-    check_conf,
-    load_records,
-    merge_parts,
-    merge_reports,
-    parts_dir,
-    scan,
-    summarize,
-)
+from ils_middleware.tasks.marc_loader import check_conf, load_records, scan, summarize
 from ils_middleware.tasks.report import run_dir, write_report
 
 logger = logging.getLogger(__name__)
@@ -41,13 +32,15 @@ and its options are the Toolbox's job options.
   Core.
 - **org_code** (optional, not sent by the Toolbox yet) names the organization
   for records without a 003.
-- **batch_size** is how many records each parallel task loads, at most
-  {MAX_BATCH_SIZE:,}.
+
+The Toolbox also sends **batch_size**, which is ignored: the run loads the
+records one after another, in one task.
 
 A record is found in Blue Core by its 003 and 001: the save keeps
 `urn:x-marc-bibframe:<003>:<001>#Work` as the Work's `bf:derivedFrom`, and
 `…#Instance` as the Instance's. A record without both is loaded under a URN for
-this run only, so loading it again makes another copy.
+this run only, so loading it again makes another copy. A record repeated in
+the file finds the copy loaded before it, as a reload would.
 
 Every record saved gets a version recorded against the Keycloak user in
 `dag_run.conf["user_uid"]`. The report is written to the reports volume, under
@@ -115,89 +108,53 @@ def _run_ids() -> tuple[str, str]:
             title="Organization code",
             description="The MARC organization code for records without a 003.",
         ),
-        "batch_size": Param(
-            MAX_BATCH_SIZE,
-            type="integer",
-            minimum=1,
-            maximum=MAX_BATCH_SIZE,
-            title="Records per task",
-            description="How many records each parallel task loads.",
-        ),
     },
 )
 def marc_loader():
     @task
-    def plan() -> list[dict]:
-        """
-        Check the options and the file, and split the records into batches,
-        before any record is loaded, so a bad option or a file that isn't MARC
-        fails the run rather than part of it.
-        """
-        conf = _conf()
-        scanned = scan(conf["marc_file"], conf["org_code"], conf["batch_size"])
-        logger.info(
-            f"{scanned['count']:,} records, dry_run={conf['dry_run']}, "
-            f"duplicate_policy={conf['duplicate_policy']}"
-        )
-        return scanned["batches"]
-
-    @task
     def bluecore_db_info() -> str:
         return get_bluecore_db()
 
-    @task(max_active_tis_per_dag=5)
-    def load_batch(batch: dict, bluecore_db: str) -> dict:
+    @task
+    def load(bluecore_db: str) -> str:
+        """
+        Check the options and the file before any record is loaded, so a bad
+        option or a file that isn't MARC fails the run rather than part of it.
+        Then load the records, write the summary, and fail if any record
+        failed.
+        """
         conf = _conf()
-        dag_id, run_id = _run_ids()
-        return load_records(
-            bluecore_db,
-            conf["marc_file"],
-            batch,
-            conf=conf,
-            run_id=run_id,
-            part_dir=parts_dir(run_dir(dag_id, run_id)),
-            # -1 when unmapped, as in a test run of the task
-            map_index=max(get_current_context()["ti"].map_index or 0, 0),
+        count = scan(conf["marc_file"])
+        logger.info(
+            f"{count:,} records, dry_run={conf['dry_run']}, "
+            f"duplicate_policy={conf['duplicate_policy']}"
         )
-
-    # all_done, as in bulk_update: when a batch dies outright, the records the
-    # other batches saved still need reporting.
-    @task(trigger_rule="all_done")
-    def report(batches: list[dict], reports: list[dict]) -> str:
-        """
-        Join the batches' rows into import.csv (and duplicates.csv), write the
-        summary, then fail if any record failed or any batch didn't report.
-        """
-        conf = _conf()
         dag_id, run_id = _run_ids()
         directory = run_dir(dag_id, run_id)
-        merge_parts(directory, "import")
-        if conf["duplicate_report"]:
-            merge_parts(directory, "duplicates")
+        report = load_records(
+            bluecore_db,
+            conf["marc_file"],
+            conf=conf,
+            run_id=run_id,
+            run_dir=directory,
+        )
 
-        merged = merge_reports(reports, conf["dry_run"])
-        summary, sections = summarize(merged)
+        summary, sections = summarize(report)
         path = write_report(
             dag_id=dag_id,
             run_id=run_id,
-            report=merged,
+            report=report,
             title="Blue Core MARC Load",
             summary=summary,
             sections=sections,
         )
-        # A batch that died pushed no XCom, so it is absent from reports
-        # rather than None in it: count the reports against the batches.
-        missing = len(batches) - sum(1 for batch_report in reports if batch_report)
-        if merged["failed"] or missing:
+        if report["failed"]:
             raise AirflowException(
-                f"{merged['failed']:,} records failed and {missing:,} batches "
-                f"did not report, see {directory / 'import.csv'}"
+                f"{report['failed']:,} records failed, see {directory / 'import.csv'}"
             )
         return path
 
-    batches = plan()
-    results = load_batch.partial(bluecore_db=bluecore_db_info()).expand(batch=batches)
-    report(batches, results)
+    load(bluecore_db_info())
 
 
 marc_loader_dag = marc_loader()
