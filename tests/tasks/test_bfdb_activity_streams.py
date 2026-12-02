@@ -1,5 +1,6 @@
 import json
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -96,6 +97,29 @@ def test_ingest_activity_stream_feed_downloads_item_objects(mocker, tmp_path):
     assert downloaded_files == [str(run_path / "123456.work")]
     assert newest_published == "2026-09-11"
     assert (run_path / "123456.work").read_bytes() == b'{"id": "123456"}'
+
+
+def test_ingest_activity_stream_feed_defaults_to_shared_uploads(mocker):
+    feed_url = "https://id.loc.gov/resources/works/activitystreams/feed/1"
+    object_url = "https://id.loc.gov/resources/works/123456"
+    feed_payload = _feed_payload(feed_url, [(object_url, "2026-09-11T00:00:00Z")])
+    mocker.patch.object(
+        bfdb_activity_streams.httpx,
+        "get",
+        return_value=MockHTTPXResponse(payload=feed_payload),
+    )
+    mocker.patch.object(Path, "mkdir")
+    mocker.patch.object(
+        bfdb_activity_streams,
+        "_download_feed_item",
+        side_effect=lambda url, feed_name, run_path, used: run_path / "123456.work",
+    )
+
+    files, _ = bfdb_activity_streams.ingest_activity_stream_feed(
+        feed_url, "run", "works", "2026-09-10", "2026-09-14"
+    )
+
+    assert files == ["/opt/airflow/uploads/run/123456.work"]
 
 
 def test_fetch_feed_retries_transient_http_errors(mocker):

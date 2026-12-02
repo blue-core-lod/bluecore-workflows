@@ -159,7 +159,7 @@ def process_activity_stream_feed(
     feed_name: str,
     current_date: str,
     run_id: str | None = None,
-    airflow_path: str = "/opt/airflow",
+    airflow_path: str = "/opt/airflow/uploads",
 ) -> FeedDownload:
     """Download new objects and return a cursor proposal without saving it."""
     run_id = run_id or create_activity_stream_run()
@@ -196,7 +196,7 @@ def ingest_activity_stream_feed(
     feed_name: str,
     cursor: str,
     current_date: str,
-    airflow_path: str = "/opt/airflow",
+    airflow_path: str = "/opt/airflow/uploads",
 ) -> tuple[list[str], str]:
     """Download objects published after the cursor through the run date."""
     if not cursor:
