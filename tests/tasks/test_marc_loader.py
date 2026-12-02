@@ -17,12 +17,12 @@ from ils_middleware.tasks import marc_loader
 from ils_middleware.tasks.marc_loader import (
     IMPORT_COLUMNS,
     MarcLoaderError,
+    _iter_records,
+    _record_identity,
+    _urn_base,
     check_conf,
-    iter_records,
     load_records,
-    record_identity,
     scan,
-    urn_base,
 )
 
 RUN_ID = "toolbox__20261130T120000_abc123"
@@ -138,28 +138,28 @@ def test_check_conf_refuses_export_to_lsp():
 
 
 def test_record_identity_uses_003_and_001():
-    assert record_identity(record(" 92005291 ", "DLC"), "CSt") == ("DLC", "92005291")
+    assert _record_identity(record(" 92005291 ", "DLC"), "CSt") == ("DLC", "92005291")
 
 
 def test_record_identity_falls_back_to_org_code():
-    assert record_identity(record("92005291"), "CSt") == ("CSt", "92005291")
+    assert _record_identity(record("92005291"), "CSt") == ("CSt", "92005291")
 
 
 def test_record_identity_without_an_org_or_001():
-    assert record_identity(record(), None) == (None, None)
+    assert _record_identity(record(), None) == (None, None)
 
 
 def test_urn_base_is_stable_with_an_org_and_001():
-    assert urn_base("DLC", "92005291", RUN_ID, 7) == ("urn:x-marc-bibframe:DLC:", True)
+    assert _urn_base("DLC", "92005291", RUN_ID, 7) == ("urn:x-marc-bibframe:DLC:", True)
 
 
 def test_urn_base_quotes_the_org():
-    assert urn_base("C St", "1", RUN_ID, 7)[0] == "urn:x-marc-bibframe:C%20St:"
+    assert _urn_base("C St", "1", RUN_ID, 7)[0] == "urn:x-marc-bibframe:C%20St:"
 
 
 @pytest.mark.parametrize("org,control", [("DLC", None), (None, "92005291")])
 def test_urn_base_is_per_load_without_a_stable_identity(org, control):
-    base, stable = urn_base(org, control, "manual__2026-11-30T12:00:00+00:00", 7)
+    base, stable = _urn_base(org, control, "manual__2026-11-30T12:00:00+00:00", 7)
     assert not stable
     assert base.startswith("urn:x-marc-bibframe:")
     assert "manual__2026-11-30T12%3A00%3A00%2B00%3A00-7:" in base
@@ -171,7 +171,7 @@ def test_urn_base_is_per_load_without_a_stable_identity(org, control):
 def test_iter_records(marc_file):
     path = marc_file([record(str(n), "DLC") for n in range(3)])
 
-    read = [(index, rec["001"].data) for index, rec, _ in iter_records(path)]
+    read = [(index, rec["001"].data) for index, rec, _ in _iter_records(path)]
 
     assert read == [(0, "0"), (1, "1"), (2, "2")]
 
@@ -181,7 +181,7 @@ def test_iter_records_ignores_a_trailer_after_the_last_record(tmp_path, trailer)
     path = tmp_path / "records.mrc"
     path.write_bytes(record("1", "DLC").as_marc() * 2 + trailer)
 
-    read = list(iter_records(str(path)))
+    read = list(_iter_records(str(path)))
 
     assert [(index, error) for index, _, error in read] == [(0, None), (1, None)]
 
@@ -198,7 +198,7 @@ def test_iter_records_reads_no_external_entities(tmp_path):
         "</record></collection>"
     )
 
-    read = list(iter_records(str(path)))
+    read = list(_iter_records(str(path)))
 
     assert len(read) == 1
     record_ = read[0][1]
@@ -209,7 +209,7 @@ def test_iter_records_reports_a_bad_binary_record(tmp_path):
     path = tmp_path / "records.mrc"
     path.write_bytes(record("1", "DLC").as_marc() + b"garbage\x1d")
 
-    read = list(iter_records(str(path)))
+    read = list(_iter_records(str(path)))
 
     assert read[0][2] is None
     assert read[1][0] == 1 and read[1][1] is None and read[1][2]
@@ -450,9 +450,9 @@ def test_load_records_fails_an_unreadable_record(plans, tmp_path):
 
 def test_load_records_carries_on_after_a_bad_record(marc_file, plans, tmp_path, mocker):
     path = marc_file([record("1", "DLC"), record("2", "DLC")])
-    convert = marc_loader.convert
+    convert = marc_loader._convert
     mocker.patch(
-        "ils_middleware.tasks.marc_loader.convert",
+        "ils_middleware.tasks.marc_loader._convert",
         side_effect=[ValueError("boom"), convert(record("2", "DLC"), "urn:x:")],
     )
 
@@ -476,13 +476,13 @@ def test_load_records_logs_progress(marc_file, plans, tmp_path, monkeypatch, cap
 
 def test_load_records_keeps_its_rows_when_it_dies(marc_file, plans, tmp_path, mocker):
     path = marc_file([record("1", "DLC"), record("2", "DLC")])
-    read = iter_records(path)
+    read = _iter_records(path)
 
     def dies(path):
         yield next(read)
         raise OSError("disk gone")
 
-    mocker.patch("ils_middleware.tasks.marc_loader.iter_records", side_effect=dies)
+    mocker.patch("ils_middleware.tasks.marc_loader._iter_records", side_effect=dies)
 
     with pytest.raises(OSError):
         load(path, tmp_path, duplicate_report=True)

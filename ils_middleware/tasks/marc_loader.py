@@ -41,6 +41,7 @@ from bluecore_models.bluecore_graph import (
     Role,
     SavePlan,
 )
+from bluecore_models.namespaces import BF
 from bluecore_models.utils.db import CURRENT_USER_ID
 from bluecore_models.utils.marc import replace_dlc_assigner
 from lxml import etree
@@ -54,7 +55,6 @@ from ils_middleware.tasks.bluecore import get_engine
 logger = logging.getLogger(__name__)
 
 URN_PREFIX = "urn:x-marc-bibframe:"
-BF = Namespace("http://id.loc.gov/ontologies/bibframe/")
 
 # What to do with a record whose Work or Instance is already in Blue Core.
 SUPPORTED_POLICIES = frozenset({"skip_report", "create_new"})
@@ -130,14 +130,14 @@ def _control_field(record: pymarc.Record, tag: str) -> str | None:
     return value or None
 
 
-def record_identity(
+def _record_identity(
     record: pymarc.Record, org_code: str | None
 ) -> tuple[str | None, str | None]:
     """The record's organization (its 003, else org_code) and its 001."""
     return (_control_field(record, "003") or org_code), _control_field(record, "001")
 
 
-def urn_base(
+def _urn_base(
     org: str | None, control_number: str | None, run_id: str, index: int
 ) -> tuple[str, bool]:
     """
@@ -157,7 +157,7 @@ def urn_base(
     return f"{URN_PREFIX}{load}:", False
 
 
-def convert(record: pymarc.Record, baseuri: str) -> Graph:
+def _convert(record: pymarc.Record, baseuri: str) -> Graph:
     """The record as BIBFRAME, with marc-bibframe's blank-node headings."""
     graph = marcxml_to_graph(
         pymarc.record_to_xml(record, namespace=True), baseuri=baseuri
@@ -209,7 +209,7 @@ def _xml_records(path: str) -> Iterator[bytes]:
             del element.getparent()[0]
 
 
-def iter_records(
+def _iter_records(
     path: str,
 ) -> Iterator[tuple[int, pymarc.Record | None, str | None]]:
     """
@@ -241,7 +241,7 @@ def scan(path: str) -> int:
 
     count = readable = 0
     try:
-        for _, record, _ in iter_records(path):
+        for _, record, _ in _iter_records(path):
             count += 1
             readable += record is not None
     except etree.XMLSyntaxError as error:
@@ -270,7 +270,7 @@ def new_report(dry_run: bool) -> dict[str, Any]:
     }
 
 
-def _own(resolution: Resolution, kind: Kind) -> list[Any]:
+def _own_entries(resolution: Resolution, kind: Kind) -> list[Any]:
     """The entries for the record's own Works or Instances, not ones it cites."""
     return [e for e in resolution.entries.get(kind, []) if e.role == Role.PRIMARY]
 
@@ -280,7 +280,7 @@ def _matched(resolution: Resolution) -> bool:
     return any(
         resolution.actions.get(str(entry.subject)) != Action.INSERT
         for kind in (Kind.WORK, Kind.INSTANCE)
-        for entry in _own(resolution, kind)
+        for entry in _own_entries(resolution, kind)
     )
 
 
@@ -292,7 +292,7 @@ def _uris(resolution: Resolution, kind: Kind, stored_only: bool) -> str:
     return " ".join(
         sorted(
             str(entry.subject)
-            for entry in _own(resolution, kind)
+            for entry in _own_entries(resolution, kind)
             if not stored_only
             or resolution.actions.get(str(entry.subject)) != Action.INSERT
         )
@@ -333,7 +333,7 @@ def _resolve(plan: SavePlan, session_maker: sessionmaker) -> Resolution:
 
 
 @dataclass
-class _Reports:
+class _ReportWriters:
     """Where a load writes its rows: import.csv, and duplicates.csv if asked."""
 
     imports: csv.DictWriter
@@ -341,7 +341,9 @@ class _Reports:
 
 
 @contextmanager
-def _report_files(run_dir: pathlib.Path, duplicate_report: bool) -> Iterator[_Reports]:
+def _open_reports(
+    run_dir: pathlib.Path, duplicate_report: bool
+) -> Iterator[_ReportWriters]:
     """
     Open import.csv, and duplicates.csv when asked for, each as name.csv.partial
     renamed into place at the end, so the Toolbox never serves half of one. A
@@ -358,7 +360,7 @@ def _report_files(run_dir: pathlib.Path, duplicate_report: bool) -> Iterator[_Re
             fh = stack.enter_context(open(partial, "w", newline=""))
             writers[name] = csv.DictWriter(fh, fieldnames=IMPORT_COLUMNS)
             writers[name].writeheader()
-        yield _Reports(writers["import"], writers.get("duplicates"))
+        yield _ReportWriters(writers["import"], writers.get("duplicates"))
 
 
 def load_records(
@@ -394,8 +396,8 @@ def load_records(
     namespace = Namespace(bc_url if bc_url.endswith("/") else f"{bc_url}/")
     session_maker = sessionmaker(bind=get_engine(bluecore_db))
 
-    with _report_files(run_dir, conf["duplicate_report"]) as reports:
-        for index, record, error in iter_records(path):
+    with _open_reports(run_dir, conf["duplicate_report"]) as writers:
+        for index, record, error in _iter_records(path):
             report["processed"] += 1
             row = {column: "" for column in IMPORT_COLUMNS} | {"record": index + 1}
             try:
@@ -406,7 +408,7 @@ def load_records(
                     index,
                     row,
                     report,
-                    reports,
+                    writers,
                     conf=conf,
                     run_id=run_id,
                     namespace=namespace,
@@ -424,7 +426,7 @@ def load_records(
                     report["errors"].append(
                         {"record": index + 1, "001": row["001"], "error": str(error)}
                     )
-            reports.imports.writerow(row)
+            writers.imports.writerow(row)
             if report["processed"] % PROGRESS_EVERY == 0:
                 logger.info(f"{report['processed']:,} records read")
 
@@ -441,7 +443,7 @@ def _load_record(
     index: int,
     row: dict[str, Any],
     report: dict[str, Any],
-    reports: _Reports,
+    writers: _ReportWriters,
     *,
     conf: dict[str, Any],
     run_id: str,
@@ -449,14 +451,14 @@ def _load_record(
     session_maker: sessionmaker,
 ) -> None:
     """Load one record, filling in its row and the load's counts."""
-    org, control_number = record_identity(record, conf["org_code"])
+    org, control_number = _record_identity(record, conf["org_code"])
     row.update(
         {"001": control_number or "", "003": org or "", "title": record.title or ""}
     )
 
-    base, stable = urn_base(org, control_number, run_id, index)
+    base, stable = _urn_base(org, control_number, run_id, index)
     source = f"{conf['marc_file']}#{index + 1}"
-    graph = convert(record, base)
+    graph = _convert(record, base)
     plan = _plan(graph, namespace, source)
     resolution = _resolve(plan, session_maker)
     notes = []
@@ -468,8 +470,8 @@ def _load_record(
     # an identifier match has no URN in common with the record, so replace
     # will need bluecore-models to save onto the matched resource.
     if _matched(resolution):
-        if reports.duplicates is not None:
-            reports.duplicates.writerow(
+        if writers.duplicates is not None:
+            writers.duplicates.writerow(
                 row
                 | {
                     "status": "matched",
@@ -493,8 +495,8 @@ def _load_record(
             return
         # create_new: the same record again, under an identity of its own. It
         # keeps its stable flag: the copy is what was asked for.
-        base, _ = urn_base(None, None, run_id, index)
-        graph = convert(record, base)
+        base, _ = _urn_base(None, None, run_id, index)
+        graph = _convert(record, base)
         plan = _plan(graph, namespace, source)
         resolution = _resolve(plan, session_maker)
         notes.append("already in Blue Core; loaded as a new copy")
