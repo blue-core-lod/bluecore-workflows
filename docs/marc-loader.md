@@ -66,7 +66,7 @@ Airflow UI sets the same ones, except `user_uid`, as its parameters.
 | `dry_run` | `true` | Resolve every record but save nothing |
 | `duplicate_policy` | `skip_report` | What to do with a record already in Blue Core |
 | `duplicate_report` | `false` | Also write `duplicates.csv` |
-| `export_to_lsp` | `false` | Not supported yet: `true` fails the run |
+| `export_to_lsp` | `false` | Export the loaded records to the library's LSP |
 | `org_code` | none | The organization for records without a 003; the Toolbox doesn't send it yet |
 | `user_uid` | none | The Keycloak user the saved versions are recorded against. Read from the conf only, so a run started from the Airflow UI saves its versions with no user |
 
@@ -144,21 +144,6 @@ finishes, so the Toolbox never serves half of one.
   back as skipped, "already in Blue Core".
 - **Two runs load the same file at once**: each can miss what the other is
   saving, and save the same record twice.
-
-## Not supported yet
-
-The DAG accepts these options and fails the run, saying they're not supported
-yet:
-
-- `duplicate_policy: replace`, which would save the incoming record over the
-  matched Work or Instance, keeping its URI;
-- `duplicate_policy: export_only`, which would leave Blue Core alone and export
-  the matched Work or Instance to the library's LSP;
-- `export_to_lsp: true`, which would export the loaded records to the LSP.
-
-A record is found in Blue Core only by its URN. Matching by ISBN, LCCN or other
-identifiers, which would find a record that came from somewhere else, isn't
-part of this DAG.
 
 [graph-toolbox#46]: https://github.com/blue-core-lod/graph-toolbox/issues/46
 [marc-bibframe]: https://github.com/blue-core-lod/marc-bibframe
