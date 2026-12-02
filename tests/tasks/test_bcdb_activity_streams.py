@@ -1,6 +1,8 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 
 from ils_middleware.tasks import bcdb_activity_streams as feeds
@@ -83,6 +85,69 @@ def test_new_versions_applies_batch_limit(monkeypatch):
         )
     ).upper()
     assert "LIMIT 50" in sql
+
+
+@pytest.mark.parametrize("batch_size", [1, 10_000])
+@pytest.mark.parametrize("recent_age", [2, 5])
+def test_generate_feeds_does_not_skip_version_inside_safety_lag(
+    tmp_path, monkeypatch, caplog, batch_size, recent_age
+):
+    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(
+            text("CREATE TABLE resource_base (id INTEGER, type TEXT, uri TEXT)")
+        )
+        connection.execute(
+            text(
+                "CREATE TABLE versions (id INTEGER, resource_id INTEGER, "
+                "keycloak_user_id TEXT, created_at DATETIME)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO resource_base VALUES "
+                "(1, 'works', 'urn:work:1'), (2, 'instances', 'urn:instance:2')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO versions VALUES "
+                "(98, 1, NULL, NULL), "
+                "(99, 1, NULL, '2026-12-02 11:50:00'), "
+                "(100, 1, NULL, :recent), "
+                "(101, 2, NULL, '2026-12-02 11:50:00')"
+            ),
+            {
+                "recent": (now - timedelta(minutes=recent_age)).strftime(
+                    "%Y-%m-%d %H:%M:%S.%f"
+                )
+            },
+        )
+
+    monkeypatch.setattr(feeds, "get_engine", lambda _: engine)
+    monkeypatch.setattr(feeds, "datetime", FrozenClock)
+
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=batch_size) == 99
+    assert feeds.load_state(tmp_path).version_id == 99
+    assert "Skipping version 98" in caplog.text
+    now += timedelta(minutes=10)
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=batch_size) == 101
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=batch_size) == 101
+
+    works = feeds.load_page(feeds.page_path(tmp_path / "works", 1))
+    instances = feeds.load_page(feeds.page_path(tmp_path / "instances", 1))
+    assert [item.id for item in works.orderedItems] == [
+        "urn:bluecore:version:99",
+        "urn:bluecore:version:100",
+    ]
+    assert [item.id for item in instances.orderedItems] == ["urn:bluecore:version:101"]
 
 
 def test_stage_feed_limits_pages_and_links_them(tmp_path):

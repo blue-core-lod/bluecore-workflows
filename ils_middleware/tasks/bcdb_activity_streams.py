@@ -39,7 +39,7 @@ STATE_FILE_NAME = "feed-state.json"
 # time while rows only become visible at commit: a concurrent writer can make
 # id 101 visible before id 100, and a cursor advanced to 101 would then skip
 # 100 forever. created_at is written while the inserting transaction is still
-# open, so excluding versions newer than this lag keeps the cursor from
+# open, so stopping at the first version newer than this lag keeps the cursor from
 # advancing past ids whose transactions may not have committed yet. The lag
 # only needs to exceed the longest writing transaction.
 VERSION_SAFETY_LAG = timedelta(minutes=5)
@@ -70,7 +70,7 @@ class FeedState(BaseModel):
 def new_versions(
     bluecore_db: str, after_id: int, batch_size: int | None = None
 ) -> dict[str, list[VersionEntry]]:
-    """Return new versions for all feeds using one ordered database query."""
+    """Return the ID-ordered prefix before the first version inside the lag."""
     earlier_version = aliased(Version)
     # An Add is the first Version for its resource. NOT EXISTS limits the work to
     # an indexed lookup per new row instead of grouping the full versions table.
@@ -86,19 +86,14 @@ def new_versions(
             Version.keycloak_user_id,
             Version.created_at,
             is_first.label("is_first"),
+            or_(
+                Version.created_at < datetime.now(UTC) - VERSION_SAFETY_LAG,
+                Version.created_at.is_(None),
+            ).label("is_ready"),
         )
         .join(ResourceBase, Version.resource_id == ResourceBase.id)
         .where(ResourceBase.type.in_(RESOURCE_TYPES))
         .where(Version.id > after_id)
-        # See VERSION_SAFETY_LAG: never pass the cursor over an id whose
-        # writing transaction may still be uncommitted. NULL created_at rows
-        # are kept so they still reach the skip-with-warning path downstream.
-        .where(
-            or_(
-                Version.created_at < datetime.now(UTC) - VERSION_SAFETY_LAG,
-                Version.created_at.is_(None),
-            )
-        )
         .order_by(Version.id)
     )
     if batch_size is not None:
@@ -107,7 +102,11 @@ def new_versions(
     entries: dict[str, list[VersionEntry]] = {name: [] for name in RESOURCE_TYPES}
     with Session(get_engine(bluecore_db)) as session:
         for row in session.execute(statement):
-            entries[row[0]].append(VersionEntry(*row[1:]))
+            # Filtering by age in SQL could skip a recent lower ID forever.
+            # NULL timestamps remain ready for the skip-with-warning path.
+            if not row.is_ready:
+                break
+            entries[row[0]].append(VersionEntry(*row[1:-1]))
     return entries
 
 
