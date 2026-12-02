@@ -23,7 +23,7 @@ dependencies = [
   "numpy",
   "pendulum",
   "psycopg[binary]>=3.3.6",
-  "pydantic",
+  "pydantic>=2.14.4",
   "pymarc",
   "rdflib",
   "sqlalchemy",
