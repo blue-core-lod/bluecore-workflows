@@ -116,6 +116,11 @@ Instances or Hubs listed in a CSV. Trigger it from the Airflow UI with:
   update, which records a version per resource against the user who triggered
   the run.
 
+## 📚 MARC loads
+The `marc_loader` DAG loads a file of MARC records into Blue Core as BIBFRAME,
+started from the Graph Toolbox's MARC to BIBFRAME page. How it works, its
+options and its reports are in [docs/marc-loader.md](docs/marc-loader.md).
+
 ## 📊 DAG run reports
 A DAG that reports on its run writes the report to the reports volume, one
 directory per DAG and one per run inside it, as JSON alongside a plain HTML
