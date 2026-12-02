@@ -552,6 +552,34 @@ def test_load_files_jsonld(mocker, tmp_path, suffix):
     assert len(save.call_args.args[1]) == 1
 
 
+@pytest.mark.parametrize("bad_content", ["{", None], ids=["malformed", "missing"])
+def test_load_files_reports_read_or_parse_errors_and_continues(
+    mocker, tmp_path, caplog, bad_content
+):
+    bad = tmp_path / "bad.json"
+    if bad_content is not None:
+        bad.write_text(bad_content, encoding="utf-8")
+    valid = tmp_path / "valid.json"
+    valid.write_text(
+        '[{"@id": "urn:work:123", "https://example.org/title": "A valid work"}]',
+        encoding="utf-8",
+    )
+    mocker.patch.object(bluecore, "get_engine")
+    mocker.patch.object(bluecore, "sessionmaker")
+    save = mocker.patch.object(bluecore, "save_graph")
+
+    errors = bluecore.load_files([str(bad), str(valid)], "db", "user")
+
+    assert errors == [str(bad)]
+    assert str(bad) in caplog.text
+    save.assert_called_once()
+    assert (
+        rdflib.URIRef("urn:work:123"),
+        rdflib.URIRef("https://example.org/title"),
+        rdflib.Literal("A valid work"),
+    ) in save.call_args.args[1]
+
+
 def test_load_files_records_save_errors_and_continues(mocker, tmp_path):
     names = ["first.json", "bad.json", "._hidden.json", "unknown.xyz", "last.json"]
     for name in names:

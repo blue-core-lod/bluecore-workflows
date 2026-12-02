@@ -417,7 +417,7 @@ def load_files(
     update_other_resources: bool = False,
 ):
     """
-    Load RDF files from a list of file paths
+    Load RDF files, returning failed paths and continuing after read or parse errors.
     """
     logger = logging.getLogger(__name__)
 
@@ -448,8 +448,13 @@ def load_files(
             errors.append(name)
             continue
 
-        graph = rdflib.Graph()
-        graph.parse(data=pathlib.Path(name).read_bytes(), format=graph_format)
+        try:
+            graph = rdflib.Graph()
+            graph.parse(data=pathlib.Path(name).read_bytes(), format=graph_format)
+        except Exception as e:  # noqa: BLE001 -- one bad file shouldn't abort the batch
+            logger.error(f"Error {e} for {name}")
+            errors.append(name)
+            continue
 
         # If deadlock occurs, try saving the graph again by sleep up to 2 seconds
         # to see if deadlock continues
