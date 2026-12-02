@@ -212,6 +212,40 @@ def page_path(feed_directory: pathlib.Path, page_number: int) -> pathlib.Path:
     return feed_directory / shard / subshard / f"{page_number}.json"
 
 
+def committed_items(
+    current_path: pathlib.Path, position: FeedPosition
+) -> list[FeedItem]:
+    """Load the current items from the specified page."""
+    current_items: list[FeedItem] = []
+    if position.count:
+        stored_items = load_page(current_path).orderedItems
+        if len(stored_items) < position.count:
+            raise ValueError(
+                f"{current_path} contains fewer items than {STATE_FILE_NAME} records"
+            )
+        # The manifest marks the committed prefix. If page publication succeeded
+        # but manifest publication failed, discard the uncommitted suffix and
+        # deterministically rebuild it from Version rows returned after version_id.
+        current_items = stored_items[: position.count]
+    return current_items
+
+
+def paginate(
+    current_items: list[FeedItem], entries: list[VersionEntry], feed_name: str
+) -> list[list[FeedItem]]:
+    # Page numbers increase with Version IDs. Only the last page is extended;
+    # earlier pages retain their entries and are never rebuilt from the database.
+    groups: list[list[FeedItem]] = [current_items]
+    for entry in entries:
+        if entry.created_at is None:
+            logger.warning("Skipping version %s: created_at is NULL", entry.id)
+            continue
+        if len(groups[-1]) == PAGE_SIZE:
+            groups.append([])
+        groups[-1].append(feed_item(entry, feed_name))
+    return groups
+
+
 def stage_feed(
     entries: list[VersionEntry],
     feed_name: str,
@@ -224,28 +258,8 @@ def stage_feed(
     feed_directory = destination / feed_name
     current_page_number = position.page
     current_path = page_path(feed_directory, current_page_number)
-    current_items: list[FeedItem] = []
-    if position.count:
-        stored_items = load_page(current_path).orderedItems
-        if len(stored_items) < position.count:
-            raise ValueError(
-                f"{current_path} contains fewer items than {STATE_FILE_NAME} records"
-            )
-        # The manifest marks the committed prefix. If page publication succeeded
-        # but manifest publication failed, discard the uncommitted suffix and
-        # deterministically rebuild it from Version rows returned after version_id.
-        current_items = stored_items[: position.count]
-
-    # Page numbers increase with Version IDs. Only the last page is extended;
-    # earlier pages retain their entries and are never rebuilt from the database.
-    groups: list[list[FeedItem]] = [current_items]
-    for entry in entries:
-        if entry.created_at is None:
-            logger.warning("Skipping version %s: created_at is NULL", entry.id)
-            continue
-        if len(groups[-1]) == PAGE_SIZE:
-            groups.append([])
-        groups[-1].append(feed_item(entry, feed_name))
+    current_items = committed_items(current_path, position)
+    groups = paginate(current_items, entries, feed_name)
 
     final_page_number = current_page_number + len(groups) - 1
     staged_paths: list[pathlib.Path] = []
@@ -264,16 +278,6 @@ def stage_feed(
         page=final_page_number,
         count=len(groups[-1]),
     )
-
-
-def generate_feeds(
-    bluecore_db: str,
-    output_directory: str = "/opt/airflow/bcdb",
-    base_url: str = "https://bcld.info",
-    batch_size: int = 10_000,
-) -> int:
-    """Stage and publish all versions in bounded, resumable batches."""
-    return populate_feeds(bluecore_db, output_directory, base_url, batch_size)
 
 
 def changed_feeds(
@@ -375,13 +379,13 @@ def stage_and_publish_batch(
     return FeedState(version_id=new_cursor, feeds=positions)
 
 
-def populate_feeds(
+def generate_feeds(
     bluecore_db: str,
     output_directory: str = "/opt/airflow/bcdb",
     base_url: str = "https://bcld.info",
     batch_size: int = 10_000,
 ) -> int:
-    """Populate the feeds in bounded, resumable Version batches."""
+    """Generate feeds in bounded, resumable Version batches."""
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
 
@@ -402,5 +406,3 @@ def populate_feeds(
             destination,
             base_url,
         )
-        if not queried:
-            return state.version_id

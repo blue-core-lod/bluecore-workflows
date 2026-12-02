@@ -258,7 +258,7 @@ def test_generate_feeds_skips_undated_versions_and_advances_state(
     assert "Skipping version 3" in caplog.text
 
 
-def test_populate_feeds_processes_bounded_batches(tmp_path, monkeypatch):
+def test_generate_feeds_processes_bounded_batches(tmp_path, monkeypatch):
     batches = [
         {"hubs": [], "works": [version_entry(1)], "instances": []},
         {"hubs": [], "works": [version_entry(2)], "instances": []},
@@ -275,7 +275,7 @@ def test_populate_feeds_processes_bounded_batches(tmp_path, monkeypatch):
     monkeypatch.setattr(feeds, "new_versions", new_versions)
 
     assert (
-        feeds.populate_feeds("postgresql://bluecore", str(tmp_path), batch_size=1) == 2
+        feeds.generate_feeds("postgresql://bluecore", str(tmp_path), batch_size=1) == 2
     )
     assert feeds.load_state(tmp_path).version_id == 2
     assert (
