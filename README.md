@@ -126,6 +126,11 @@ Failed runs retain their downloads and cursors for investigation and replay;
 successful runs delete their downloads and empty run directory. Only one
 BFDB run is active at a time.
 
+Retrying BFDB download collection with the same upstream paths reuses completed
+JSON output when the source files have already been renamed or removed, and
+finishes any interrupted source cleanup. Missing inputs without completed output
+still fail collection.
+
 The BCDB producer skips versions with a NULL `created_at`, logging the version
 ID rather than inventing a publication timestamp. Its version checkpoint still
 advances past those rows, allowing later versions to publish.

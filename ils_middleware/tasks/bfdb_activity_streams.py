@@ -64,7 +64,7 @@ def feed_run_path(airflow_path: str, run_id: str) -> pathlib.Path:
 
 
 def combine_downloads(feed_downloads: list[list[str]]) -> list[str]:
-    """Combine different feed types for the same LC ID into one JSON array."""
+    """Combine feed types per LC ID, reusing completed output on retries."""
     grouped: dict[tuple[pathlib.Path, str], list[pathlib.Path]] = {}
     for downloads in feed_downloads:
         for file_path in downloads:
@@ -73,6 +73,14 @@ def combine_downloads(feed_downloads: list[list[str]]) -> list[str]:
 
     collected: list[str] = []
     for (parent, lc_id), paths in grouped.items():
+        combined_path = parent / f"{lc_id}.json"
+        if combined_path.is_file() and any(not path.exists() for path in paths):
+            # Output is published atomically before any source is removed.
+            for path in paths:
+                if path != combined_path:
+                    path.unlink(missing_ok=True)
+            collected.append(str(combined_path))
+            continue
         if len(paths) == 1:
             collected.append(str(_ensure_json_suffix(paths[0])))
             continue

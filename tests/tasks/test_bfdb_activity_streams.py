@@ -457,6 +457,65 @@ def test_combine_downloads_merges_same_lc_id_across_feed_types(tmp_path):
     assert json.loads(renamed_hub_path.read_text(encoding="utf-8")) == [{"@id": "hub"}]
 
 
+@pytest.mark.parametrize("suffixes", [("work",), ("work", "instance")])
+def test_combine_downloads_can_retry_with_same_input_paths(tmp_path, suffixes):
+    paths = [tmp_path / f"123.{suffix}" for suffix in suffixes]
+    documents = [{"@id": f"urn:{suffix}:123"} for suffix in suffixes]
+    for path, document in zip(paths, documents):
+        path.write_text(json.dumps([document]), encoding="utf-8")
+    downloads = [[str(path)] for path in paths]
+
+    first_attempt = bfdb_activity_streams.combine_downloads(downloads)
+    retry = bfdb_activity_streams.combine_downloads(downloads)
+
+    assert retry == first_attempt == [str(tmp_path / "123.json")]
+    assert json.loads(Path(retry[0]).read_text(encoding="utf-8")) == documents
+    assert all(not path.exists() for path in paths)
+
+
+def test_combine_downloads_retries_interrupted_cleanup(monkeypatch, tmp_path):
+    work = tmp_path / "123.work"
+    instance = tmp_path / "123.instance"
+    work.write_text('[{"@id": "work"}]', encoding="utf-8")
+    instance.write_text('[{"@id": "instance"}]', encoding="utf-8")
+    downloads = [[str(work)], [str(instance)]]
+    unlink = Path.unlink
+
+    def interrupt_cleanup(path, *args, **kwargs):
+        if path == instance:
+            raise OSError("cleanup interrupted")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt_cleanup)
+        with pytest.raises(OSError, match="cleanup interrupted"):
+            bfdb_activity_streams.combine_downloads(downloads)
+
+    retry = bfdb_activity_streams.combine_downloads(downloads)
+
+    assert retry == [str(tmp_path / "123.json")]
+    assert json.loads(Path(retry[0]).read_text(encoding="utf-8")) == [
+        {"@id": "work"},
+        {"@id": "instance"},
+    ]
+    assert not work.exists()
+    assert not instance.exists()
+
+
+@pytest.mark.parametrize("suffixes", [("work",), ("work", "instance")])
+def test_combine_downloads_rejects_missing_inputs_without_output(tmp_path, suffixes):
+    instance = tmp_path / "123.instance"
+    instance.write_text('[{"@id": "instance"}]', encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError):
+        bfdb_activity_streams.combine_downloads(
+            [[str(tmp_path / f"123.{suffix}")] for suffix in suffixes]
+        )
+
+    assert not (tmp_path / "123.json").exists()
+    assert instance.exists()
+
+
 def test_combine_downloads_rejects_non_array_documents(tmp_path):
     work_path = tmp_path / "1234.work"
     instance_path = tmp_path / "1234.instance"
