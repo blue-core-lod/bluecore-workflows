@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from ils_middleware.dags.bfdb import process_activity_streams
@@ -82,6 +84,36 @@ def test_cleanup_keeps_downloads_when_any_batch_has_errors(tmp_path):
     dag.get_task("delete_file_path").python_callable([str(path)], [[], [str(path)], []])
 
     assert path.exists()
+
+
+def test_cleanup_resumes_after_an_interrupted_deletion(tmp_path, monkeypatch):
+    run_path = tmp_path / "uploads" / "run"
+    run_path.mkdir(parents=True)
+    paths = [run_path / f"{number}.json" for number in range(3)]
+    for path in paths:
+        path.touch()
+    files = [str(path) for path in paths]
+    cleanup = dag.get_task("delete_file_path").python_callable
+    unlink = Path.unlink
+
+    def interrupt_deletion(path, *, missing_ok=False):
+        if path == paths[1]:
+            raise PermissionError("deletion interrupted")
+        return unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt_deletion)
+        with pytest.raises(PermissionError, match="deletion interrupted"):
+            cleanup(files, [[]])
+
+    assert not paths[0].exists()
+    assert all(path.exists() for path in paths[1:])
+
+    cleanup(files, [[]])
+    cleanup(files, [[]])
+
+    assert not run_path.exists()
+    assert run_path.parent.is_dir()
 
 
 def test_loader_passes_files(mocker, get_db):

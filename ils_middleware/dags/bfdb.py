@@ -88,7 +88,9 @@ def process_activity_streams():
 
         current_path = pathlib.Path(files[0])
         remove_empty_parent = current_path.parent.name != "uploads"
-        delete_upload(upload=files, remove_empty_parent=remove_empty_parent)
+        delete_upload(
+            upload=files, remove_empty_parent=remove_empty_parent, missing_ok=True
+        )
 
     @task
     def bfdb_batch_files(files: list[str]) -> list[list[str]]:

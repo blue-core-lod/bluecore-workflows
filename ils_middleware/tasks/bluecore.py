@@ -9,6 +9,7 @@ import tarfile
 import time
 import zipfile
 from collections.abc import Iterator
+from contextlib import suppress
 
 import rdflib
 from airflow.providers.postgres.hooks.postgres import PostgresHook
@@ -149,10 +150,13 @@ def batch_archived_files(
     ]
 
 
-def delete_upload(upload: str | list[str], remove_empty_parent: bool = False) -> None:
-    """
-    Deletes upload file
-    """
+def delete_upload(
+    upload: str | list[str],
+    remove_empty_parent: bool = False,
+    *,
+    missing_ok: bool = False,
+) -> None:
+    """Delete upload files and optionally remove their empty parent."""
     if not upload:
         return
 
@@ -161,12 +165,13 @@ def delete_upload(upload: str | list[str], remove_empty_parent: bool = False) ->
 
     for to_remove in upload:
         upload_path = pathlib.Path(to_remove)
-        upload_path.unlink()
+        upload_path.unlink(missing_ok=missing_ok)
 
     if remove_empty_parent:
         parent_dir = pathlib.Path(upload[0]).parent
-        if parent_dir.exists() and not any(parent_dir.iterdir()):
-            parent_dir.rmdir()
+        with suppress(FileNotFoundError):
+            if not any(parent_dir.iterdir()):
+                parent_dir.rmdir()
 
 
 def is_zip(file_name: str) -> bool:

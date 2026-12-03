@@ -123,8 +123,9 @@ The BFDB consumer requires seeded `bfdb_works`, `bfdb_instances`, and
 including the feed-specific `.work`, `.instance`, and `.hub` files. Cursors
 advance only after all mapped load batches succeed without file errors.
 Failed runs retain their downloads and cursors for investigation and replay;
-successful runs delete their downloads and empty run directory. Only one
-BFDB run is active at a time.
+successful runs delete their downloads and empty run directory. Retrying this
+cleanup skips files that were already deleted. Only one BFDB run is active at
+a time.
 
 Retrying BFDB download collection with the same upstream paths reuses completed
 JSON output when the source files have already been renamed or removed, and
