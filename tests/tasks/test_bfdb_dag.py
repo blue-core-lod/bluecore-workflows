@@ -1,7 +1,19 @@
 import pytest
 
+from ils_middleware.dags.bfdb import process_activity_streams
 from ils_middleware.dags.bfdb import process_activity_streams_dag as dag
 from ils_middleware.tasks import bfdb_activity_streams as bfdb
+
+
+@pytest.fixture
+def get_db(mocker):
+    return mocker.patch("ils_middleware.dags.bfdb.get_bluecore_db", return_value="db")
+
+
+def test_database_connection_is_resolved_only_at_task_runtime(get_db):
+    built_dag = process_activity_streams()
+    get_db.assert_not_called()
+    assert "bluecore_db_info" not in built_dag.task_ids
 
 
 def test_cursor_commit_follows_load_and_precedes_cleanup():
@@ -14,8 +26,8 @@ def test_cursor_commit_follows_load_and_precedes_cleanup():
     assert dag.max_active_runs == 1
 
 
-def test_process_feed_stages_downloads_on_shared_worker_volume(mocker):
-    mocker.patch.object(bfdb, "get_last_cursor", return_value="2026-12-01")
+def test_process_feed_stages_downloads_on_shared_worker_volume(mocker, get_db):
+    get_cursor = mocker.patch.object(bfdb, "get_last_cursor", return_value="2026-12-01")
 
     def fake_ingest(url, run_id, feed_name, cursor, current_date, airflow_path):
         return [
@@ -25,10 +37,23 @@ def test_process_feed_stages_downloads_on_shared_worker_volume(mocker):
     mocker.patch.object(bfdb, "ingest_activity_stream_feed", side_effect=fake_ingest)
 
     result = dag.get_task("process_feed").python_callable(
-        bfdb.ACTIVITY_STREAM_FEEDS[0], "run", "db", "2026-12-02"
+        bfdb.ACTIVITY_STREAM_FEEDS[0], "run", "2026-12-02"
     )
 
+    get_db.assert_called_once_with()
+    get_cursor.assert_called_once_with("db", "bfdb_works")
     assert result["files"] == ["/opt/airflow/uploads/run/123.work"]
+
+
+def test_cursor_commit_resolves_database_connection(mocker, get_db):
+    commit = mocker.patch("ils_middleware.dags.bfdb.commit_feed_cursors")
+    downloads = [{"cursor_name": "bfdb_works", "cursor": "2026-12-02", "files": []}]
+    errors = [[]]
+
+    assert dag.get_task("commit_cursors").python_callable(downloads, errors) is None
+
+    get_db.assert_called_once_with()
+    commit.assert_called_once_with("db", downloads, errors)
 
 
 @pytest.mark.parametrize("errors", [[], [[]], [[], []]])
@@ -59,14 +84,15 @@ def test_cleanup_keeps_downloads_when_any_batch_has_errors(tmp_path):
     assert path.exists()
 
 
-def test_loader_passes_files(mocker):
+def test_loader_passes_files(mocker, get_db):
     load = mocker.patch("ils_middleware.dags.bfdb.load_files", return_value=[])
     assert (
         dag.get_task("bfdb_file_loader").python_callable(
-            bluecore_db="db", user_uid="BFDB Agent", files=["1234.hub"]
+            user_uid="BFDB Agent", files=["1234.hub"]
         )
         == []
     )
+    get_db.assert_called_once_with()
     load.assert_called_once_with(
         bluecore_db="db",
         user_uid="BFDB Agent",

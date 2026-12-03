@@ -45,10 +45,6 @@ def process_activity_streams():
         return create_activity_stream_run()
 
     @task
-    def bluecore_db_info() -> str:
-        return get_bluecore_db()
-
-    @task
     def read_run_date() -> str:
         return current_run_date()
 
@@ -60,14 +56,13 @@ def process_activity_streams():
     def process_feed(
         feed_config: dict[str, str],
         activity_stream_run_id: str,
-        bluecore_db: str,
         current_date: str,
     ) -> FeedDownload:
         feed_name = feed_config["feed_name"]
         feed_url = feed_config["feed_url"]
         logger.info(f"Processing activity stream feed {feed_url}")
         return process_activity_stream_feed(
-            bluecore_db, feed_url, feed_name, current_date, activity_stream_run_id
+            get_bluecore_db(), feed_url, feed_name, current_date, activity_stream_run_id
         )
 
     @task
@@ -76,11 +71,10 @@ def process_activity_streams():
 
     @task(trigger_rule="none_failed")
     def commit_cursors(
-        bluecore_db: str,
         feed_downloads: list[FeedDownload],
         errors: list[list[str]],
     ) -> None:
-        commit_feed_cursors(bluecore_db, feed_downloads, errors)
+        commit_feed_cursors(get_bluecore_db(), feed_downloads, errors)
 
     @task(trigger_rule="none_failed")
     def delete_file_path(files: list[str], errors: list[list[str]]):
@@ -102,32 +96,27 @@ def process_activity_streams():
         return batch_files(files)
 
     @task
-    def bfdb_file_loader(**kwargs):
+    def bfdb_file_loader(files: list[str], user_uid: str) -> list[str]:
         return load_files(
-            bluecore_db=kwargs["bluecore_db"],
-            user_uid=kwargs["user_uid"],
-            files=kwargs["files"],
+            bluecore_db=get_bluecore_db(),
+            user_uid=user_uid,
+            files=files,
         )
 
     activity_stream_run_id = create_run_id()
-    bluecore_db = bluecore_db_info()
     current_date = read_run_date()
     feed_downloads = process_feed.partial(
         activity_stream_run_id=activity_stream_run_id,
-        bluecore_db=bluecore_db,
         current_date=current_date,
     ).expand(feed_config=ACTIVITY_STREAM_FEEDS)
 
     files = collect_downloads(feed_downloads)
     bfdb_batches = bfdb_batch_files(files=files)
-    errors = bfdb_file_loader.partial(
-        bluecore_db=bluecore_db,
-        user_uid=BFDB_AGENT_USER_UID,
-    ).expand(files=bfdb_batches)
-    delete_task = delete_file_path(files=files, errors=errors)
-    committed = commit_cursors(
-        bluecore_db=bluecore_db, feed_downloads=feed_downloads, errors=errors
+    errors = bfdb_file_loader.partial(user_uid=BFDB_AGENT_USER_UID).expand(
+        files=bfdb_batches
     )
+    delete_task = delete_file_path(files=files, errors=errors)
+    committed = commit_cursors(feed_downloads=feed_downloads, errors=errors)
     committed >> delete_task
 
 
