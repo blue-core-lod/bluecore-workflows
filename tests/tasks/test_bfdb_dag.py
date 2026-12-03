@@ -28,6 +28,16 @@ def test_cursor_commit_follows_load_and_precedes_cleanup():
     assert dag.max_active_runs == 1
 
 
+def test_expired_download_cleanup_runs_before_downloads(mocker):
+    prune = mocker.patch("ils_middleware.dags.bfdb.prune_expired_downloads")
+    cleanup = dag.get_task("cleanup_expired_downloads")
+
+    assert "create_run_id" in cleanup.upstream_task_ids
+    assert cleanup.task_id in dag.get_task("process_feed").upstream_task_ids
+    cleanup.python_callable("current")
+    prune.assert_called_once_with("current")
+
+
 def test_process_feed_stages_downloads_on_shared_worker_volume(mocker, get_db):
     get_cursor = mocker.patch.object(bfdb, "get_last_cursor", return_value="2026-12-01")
 
@@ -44,7 +54,7 @@ def test_process_feed_stages_downloads_on_shared_worker_volume(mocker, get_db):
 
     get_db.assert_called_once_with()
     get_cursor.assert_called_once_with("db", "bfdb_works")
-    assert result["files"] == ["/opt/airflow/uploads/run/123.work"]
+    assert result["files"] == ["/opt/airflow/uploads/bfdb/run/123.work"]
 
 
 def test_cursor_commit_resolves_database_connection(mocker, get_db):
@@ -61,7 +71,7 @@ def test_cursor_commit_resolves_database_connection(mocker, get_db):
 @pytest.mark.parametrize("errors", [[], [[]], [[], []]])
 def test_cleanup_removes_successful_downloads(tmp_path, errors):
     uploads = tmp_path / "uploads"
-    run_path = uploads / "run"
+    run_path = uploads / "bfdb" / "run"
     run_path.mkdir(parents=True)
     paths = [run_path / "1234.json", run_path / "5678.json"]
     for path in paths:
@@ -74,6 +84,7 @@ def test_cleanup_removes_successful_downloads(tmp_path, errors):
     )
 
     assert not run_path.exists()
+    assert run_path.parent.is_dir()
     assert unrelated.exists()
 
 
@@ -87,7 +98,7 @@ def test_cleanup_keeps_downloads_when_any_batch_has_errors(tmp_path):
 
 
 def test_cleanup_resumes_after_an_interrupted_deletion(tmp_path, monkeypatch):
-    run_path = tmp_path / "uploads" / "run"
+    run_path = tmp_path / "uploads" / "bfdb" / "run"
     run_path.mkdir(parents=True)
     paths = [run_path / f"{number}.json" for number in range(3)]
     for path in paths:
@@ -114,6 +125,21 @@ def test_cleanup_resumes_after_an_interrupted_deletion(tmp_path, monkeypatch):
 
     assert not run_path.exists()
     assert run_path.parent.is_dir()
+
+
+@pytest.mark.parametrize("directory", ["uploads", "uploads/bfdb"])
+def test_cleanup_preserves_upload_roots(tmp_path, mocker, directory):
+    root = tmp_path / directory
+    root.mkdir(parents=True)
+    path = root / "unexpected.json"
+    path.touch()
+    remove_dir = mocker.spy(Path, "rmdir")
+
+    dag.get_task("delete_file_path").python_callable([str(path)], [])
+
+    assert not path.exists()
+    assert root.is_dir()
+    remove_dir.assert_not_called()
 
 
 def test_loader_passes_files(mocker, get_db):

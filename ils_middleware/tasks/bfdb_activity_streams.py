@@ -1,7 +1,11 @@
 import json
+import logging
 import pathlib
+import shutil
+import stat
 import uuid
 from datetime import date, datetime, timedelta
+from time import time
 from typing import TypedDict
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -23,9 +27,13 @@ from ils_middleware.tasks.bfdb.schema.schema_feed import ActivityStreamsFeed
 from ils_middleware.tasks.bluecore import get_engine
 
 BFDB_CURSOR_PREFIX = "bfdb_"
+BFDB_DOWNLOAD_DIR = "/opt/airflow/uploads/bfdb"
+BFDB_DOWNLOAD_RETENTION = timedelta(days=7)
 BFDB_TIMEZONE = ZoneInfo("America/New_York")
 STALE_PAGE_LIMIT = 2
 RETRY_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
+
 FEED_FILE_SUFFIXES = {
     "hubs": "hub",
     "works": "work",
@@ -61,6 +69,43 @@ def create_activity_stream_run() -> str:
 
 def feed_run_path(airflow_path: str, run_id: str) -> pathlib.Path:
     return pathlib.Path(airflow_path) / run_id
+
+
+def prune_expired_downloads(
+    current_run_id: str, airflow_path: str = BFDB_DOWNLOAD_DIR
+) -> None:
+    """Remove old BFDB run directories before starting a new download."""
+    root = pathlib.Path(airflow_path)
+    cutoff = time() - BFDB_DOWNLOAD_RETENTION.total_seconds()
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            return
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        logger.warning("Could not inspect BFDB download directory %s: %s", root, error)
+        return
+
+    for entry in entries:
+        if entry.name == current_run_id:
+            continue
+        try:
+            run_id = uuid.UUID(entry.name)
+        except ValueError:
+            continue
+        if run_id.version != 4 or str(run_id) != entry.name:
+            continue
+
+        try:
+            metadata = entry.lstat()
+            if stat.S_ISDIR(metadata.st_mode) and metadata.st_mtime < cutoff:
+                shutil.rmtree(entry)
+                logger.info("Removed expired BFDB run directory %s", entry)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            logger.warning("Could not remove expired BFDB run %s: %s", entry, error)
 
 
 def combine_downloads(feed_downloads: list[list[str]]) -> list[str]:
@@ -170,7 +215,7 @@ def process_activity_stream_feed(
     feed_name: str,
     current_date: str,
     run_id: str | None = None,
-    airflow_path: str = "/opt/airflow/uploads",
+    airflow_path: str = BFDB_DOWNLOAD_DIR,
 ) -> FeedDownload:
     """Download new objects and return a cursor proposal without saving it."""
     run_id = run_id or create_activity_stream_run()
@@ -208,7 +253,7 @@ def ingest_activity_stream_feed(
     feed_name: str,
     cursor: str,
     current_date: str,
-    airflow_path: str = "/opt/airflow/uploads",
+    airflow_path: str = BFDB_DOWNLOAD_DIR,
 ) -> tuple[list[str], str]:
     """Download objects published after the cursor through the run date."""
     if not cursor:

@@ -1,4 +1,5 @@
 import json
+import os
 import uuid
 from pathlib import Path
 
@@ -120,7 +121,53 @@ def test_ingest_activity_stream_feed_defaults_to_shared_uploads(mocker):
         feed_url, "run", "works", "2026-09-10", "2026-09-14"
     )
 
-    assert files == ["/opt/airflow/uploads/run/123456.work"]
+    assert files == ["/opt/airflow/uploads/bfdb/run/123456.work"]
+
+
+def test_prune_expired_downloads_only_removes_old_bfdb_runs(tmp_path, mocker):
+    uploads = tmp_path / "uploads"
+    root = uploads / "bfdb"
+    root.mkdir(parents=True)
+    expired, recent, active, link = (
+        root / str(uuid.UUID(int=number, version=4)) for number in range(1, 5)
+    )
+    unrelated = uploads / expired.name
+    non_run = root / "notes"
+    for directory in (expired, recent, active, unrelated, non_run):
+        directory.mkdir()
+        (directory / "record.json").touch()
+    link.symlink_to(unrelated, target_is_directory=True)
+
+    now = 2_000_000
+    mocker.patch.object(bfdb_activity_streams, "time", return_value=now)
+    for directory in (expired, active, unrelated, non_run):
+        old_mtime = now - 8 * 86_400
+        os.utime(directory, (old_mtime, old_mtime))
+    recent_mtime = now - 6 * 86_400
+    os.utime(recent, (recent_mtime, recent_mtime))
+
+    bfdb_activity_streams.prune_expired_downloads(active.name, str(root))
+
+    assert not expired.exists()
+    assert all(
+        (directory / "record.json").is_file()
+        for directory in (recent, active, unrelated, non_run)
+    )
+    assert link.is_symlink()
+
+
+def test_prune_expired_downloads_skips_a_symlinked_root(tmp_path, mocker):
+    uploads = tmp_path / "uploads"
+    run_directory = uploads / str(uuid.UUID(int=1, version=4))
+    run_directory.mkdir(parents=True)
+    bfdb_root = tmp_path / "bfdb"
+    bfdb_root.symlink_to(uploads, target_is_directory=True)
+    os.utime(run_directory, (0, 0))
+    mocker.patch.object(bfdb_activity_streams, "time", return_value=2_000_000)
+
+    bfdb_activity_streams.prune_expired_downloads("current", str(bfdb_root))
+
+    assert run_directory.is_dir()
 
 
 def test_fetch_feed_retries_transient_http_errors(mocker):

@@ -118,6 +118,7 @@ Instances or Hubs listed in a CSV. Trigger it from the Airflow UI with:
 
 ## Activity streams
 
+The BFDB consumer is intended to run daily at midnight Eastern time.
 The BFDB consumer requires seeded `bfdb_works`, `bfdb_instances`, and
 `bfdb_hubs` cursors in `activity_streams_cursor`. It loads downloads as JSON-LD,
 including the feed-specific `.work`, `.instance`, and `.hub` files. BFDB commits
@@ -127,6 +128,11 @@ failures leave the downloads available for investigation and replay. After the
 cursors commit, cleanup deletes the downloads and empty run directory. Retrying
 cleanup skips files that were already deleted. Only one BFDB run is active at
 a time.
+
+After a failed DAG run, normally let the next scheduled run resume from the
+saved cursors. Each run stages downloads in a fresh directory at
+`/opt/airflow/uploads/bfdb/<RUN_ID>`. At startup, BFDB removes its run directories
+last modified more than seven days ago, excluding the current run.
 
 Retrying BFDB download collection with the same upstream paths reuses completed
 JSON output when the source files have already been renamed or removed, and

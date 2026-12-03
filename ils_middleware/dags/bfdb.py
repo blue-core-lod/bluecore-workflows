@@ -9,12 +9,14 @@ from airflow.sdk import dag, task
 
 from ils_middleware.tasks.bfdb_activity_streams import (
     ACTIVITY_STREAM_FEEDS,
+    BFDB_DOWNLOAD_DIR,
     FeedDownload,
     combine_downloads,
     commit_feed_cursors,
     create_activity_stream_run,
     current_run_date,
     process_activity_stream_feed,
+    prune_expired_downloads,
 )
 from ils_middleware.tasks.bluecore import (
     batch_files,
@@ -43,6 +45,10 @@ def process_activity_streams():
     @task
     def create_run_id() -> str:
         return create_activity_stream_run()
+
+    @task
+    def cleanup_expired_downloads(activity_stream_run_id: str) -> None:
+        prune_expired_downloads(activity_stream_run_id)
 
     @task
     def read_run_date() -> str:
@@ -87,7 +93,10 @@ def process_activity_streams():
             return
 
         current_path = pathlib.Path(files[0])
-        remove_empty_parent = current_path.parent.name != "uploads"
+        remove_empty_parent = current_path.parent.name not in {
+            "uploads",
+            pathlib.Path(BFDB_DOWNLOAD_DIR).name,
+        }
         delete_upload(
             upload=files, remove_empty_parent=remove_empty_parent, missing_ok=True
         )
@@ -111,6 +120,7 @@ def process_activity_streams():
         activity_stream_run_id=activity_stream_run_id,
         current_date=current_date,
     ).expand(feed_config=ACTIVITY_STREAM_FEEDS)
+    cleanup_expired_downloads(activity_stream_run_id) >> feed_downloads
 
     files = collect_downloads(feed_downloads)
     bfdb_batches = bfdb_batch_files(files=files)
