@@ -186,6 +186,22 @@ def test_iter_records_ignores_a_trailer_after_the_last_record(tmp_path, trailer)
     assert [(index, error) for index, _, error in read] == [(0, None), (1, None)]
 
 
+@pytest.mark.parametrize("separator", [b"\n", b"\r\n"])
+def test_iter_records_reads_records_separated_by_newlines(tmp_path, separator):
+    path = tmp_path / "records.mrc"
+    path.write_bytes(
+        record("1", "DLC").as_marc()
+        + separator
+        + record("2", "DLC").as_marc()
+        + separator
+    )
+
+    read = list(_iter_records(str(path)))
+
+    assert [error for _, _, error in read] == [None, None]
+    assert [rec["001"].data for _, rec, _ in read] == ["1", "2"]
+
+
 def test_iter_records_reads_no_external_entities(tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("SECRET")
@@ -413,6 +429,8 @@ def test_load_records_create_new_gives_a_match_a_new_identity(
     first, second = plans.graphs
     assert "urn:x-marc-bibframe:DLC:92005291#Work" in subjects(first)
     assert "urn:x-marc-bibframe:DLC:92005291#Work" not in subjects(second)
+    # the copy keeps the organization it came from
+    assert f"urn:x-marc-bibframe:DLC:{RUN_ID}-0:92005291#Work" in subjects(second)
     assert plans.applied == [second]
     [row] = rows(tmp_path)
     assert row["status"] == "created"

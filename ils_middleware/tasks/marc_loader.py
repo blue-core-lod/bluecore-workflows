@@ -80,8 +80,9 @@ IMPORT_COLUMNS = [
 
 # The end of a binary MARC record.
 RECORD_TERMINATOR = b"\x1d"
-# What some exports leave after the last binary record: spaces, line ends and
-# a DOS end-of-file ^Z. The Toolbox accepts an upload ending with them.
+# What some exports leave between binary records or after the last one:
+# spaces, line ends and a DOS end-of-file ^Z. The Toolbox accepts an upload
+# ending with them.
 TRAILER = b" \t\r\n\x1a"
 _CHUNK = 1024 * 1024
 
@@ -184,9 +185,9 @@ def _raw_records(path: str) -> Iterator[bytes]:
             buffer += chunk
             *records, buffer = buffer.split(RECORD_TERMINATOR)
             for raw in records:
-                if raw.strip(TRAILER):
+                if raw := raw.lstrip(TRAILER):
                     yield raw + RECORD_TERMINATOR
-        if buffer.strip(TRAILER):
+        if buffer := buffer.lstrip(TRAILER):
             yield buffer
 
 
@@ -495,7 +496,7 @@ def _load_record(
             return
         # create_new: the same record again, under an identity of its own. It
         # keeps its stable flag: the copy is what was asked for.
-        base, _ = _urn_base(None, None, run_id, index)
+        base, _ = _urn_base(org, None, run_id, index)
         graph = _convert(record, base)
         plan = _plan(graph, namespace, source)
         resolution = _resolve(plan, session_maker)
