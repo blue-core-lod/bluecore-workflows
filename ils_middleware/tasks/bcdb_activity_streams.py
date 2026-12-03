@@ -4,13 +4,16 @@ import logging
 import pathlib
 import tempfile
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from bluecore_models.models import ResourceBase, Version
+from psycopg.errors import LockNotAvailable
 from pydantic import BaseModel, Field
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, aliased
+from tenacity import retry, retry_if_result, stop_after_attempt, wait_exponential
 
 from ils_middleware.tasks.bfdb.schema.schema_feed import (
     ActivityStreamsCollection,
@@ -35,14 +38,6 @@ RESOURCE_TYPES = {
 }
 EVENT_ID_PREFIX = "urn:bluecore:version:"
 STATE_FILE_NAME = "feed-state.json"
-# The feed cursor is a Version id, but sequence ids are allocated at insert
-# time while rows only become visible at commit: a concurrent writer can make
-# id 101 visible before id 100, and a cursor advanced to 101 would then skip
-# 100 forever. created_at is written while the inserting transaction is still
-# open, so stopping at the first version newer than this lag keeps the cursor from
-# advancing past ids whose transactions may not have committed yet. The lag
-# only needs to exceed the longest writing transaction.
-VERSION_SAFETY_LAG = timedelta(minutes=5)
 logger = logging.getLogger(__name__)
 
 
@@ -67,10 +62,31 @@ class FeedState(BaseModel):
     )
 
 
+@retry(
+    retry=retry_if_result(lambda cutoff: cutoff is None),
+    stop=stop_after_attempt(4),
+    wait=wait_exponential(multiplier=1),
+    retry_error_callback=lambda _: None,
+)
+def get_version_cutoff(bluecore_db: str) -> int | None:
+    """Return a settled version ID, or None if the versions table is busy."""
+    try:
+        with get_engine(bluecore_db).begin() as connection:
+            # INSERT holds a conflicting lock and allocates the ID from an
+            # ascending CACHE 1 sequence. Once this lock succeeds, later
+            # inserts will receive IDs above the maximum we read here.
+            connection.execute(text("LOCK TABLE versions IN SHARE MODE NOWAIT"))
+            return connection.scalar(select(func.max(Version.id))) or 0
+    except DBAPIError as error:
+        if isinstance(error.orig, LockNotAvailable):
+            return None
+        raise
+
+
 def new_versions(
-    bluecore_db: str, after_id: int, batch_size: int | None = None
+    bluecore_db: str, after_id: int, cutoff: int, batch_size: int
 ) -> dict[str, list[VersionEntry]]:
-    """Return the ID-ordered prefix before the first version inside the lag."""
+    """Read the next bounded batch of feed versions through the cutoff."""
     earlier_version = aliased(Version)
     # An Add is the first Version for its resource. NOT EXISTS limits the work to
     # an indexed lookup per new row instead of grouping the full versions table.
@@ -86,27 +102,24 @@ def new_versions(
             Version.keycloak_user_id,
             Version.created_at,
             is_first.label("is_first"),
-            or_(
-                Version.created_at < datetime.now(UTC) - VERSION_SAFETY_LAG,
-                Version.created_at.is_(None),
-            ).label("is_ready"),
         )
         .join(ResourceBase, Version.resource_id == ResourceBase.id)
-        .where(ResourceBase.type.in_(RESOURCE_TYPES))
-        .where(Version.id > after_id)
+        .where(
+            ResourceBase.type.in_(RESOURCE_TYPES),
+            Version.id > after_id,
+            Version.id <= cutoff,
+        )
         .order_by(Version.id)
+        .limit(batch_size)
     )
-    if batch_size is not None:
-        statement = statement.limit(batch_size)
-
-    entries: dict[str, list[VersionEntry]] = {name: [] for name in RESOURCE_TYPES}
+    entries: dict[str, list[VersionEntry]] = {}
     with Session(get_engine(bluecore_db)) as session:
-        for row in session.execute(statement):
-            # Filtering by age in SQL could skip a recent lower ID forever.
-            # NULL timestamps remain ready for the skip-with-warning path.
-            if not row.is_ready:
-                break
-            entries[row[0]].append(VersionEntry(*row[1:-1]))
+        for resource_type, version_id, uri, actor, created_at, first in session.execute(
+            statement
+        ):
+            entries.setdefault(resource_type, []).append(
+                VersionEntry(version_id, uri, actor, created_at, first)
+            )
     return entries
 
 
@@ -224,7 +237,7 @@ def committed_items(
             )
         # The manifest marks the committed prefix. If page publication succeeded
         # but manifest publication failed, discard the uncommitted suffix and
-        # deterministically rebuild it from Version rows returned after version_id.
+        # rebuild it from version IDs above the saved cursor.
         current_items = stored_items[: position.count]
     return current_items
 
@@ -232,8 +245,7 @@ def committed_items(
 def paginate(
     current_items: list[FeedItem], entries: list[VersionEntry], feed_name: str
 ) -> list[list[FeedItem]]:
-    # Page numbers increase with Version IDs. Only the last page is extended;
-    # earlier pages retain their entries and are never rebuilt from the database.
+    # Append versions in ID order starting at the last published page.
     groups: list[list[FeedItem]] = [current_items]
     for entry in entries:
         if entry.created_at is None:
@@ -279,33 +291,12 @@ def stage_feed(
     )
 
 
-def changed_feeds(
-    queried: dict[str, list[VersionEntry]],
-) -> dict[str, list[VersionEntry]]:
-    return {name: entries for name, entries in queried.items() if entries}
-
-
 def missing_collections(destination: pathlib.Path) -> set[str]:
     return {
         name
         for name in RESOURCE_TYPES
         if not (destination / name / "feed.json").exists()
     }
-
-
-def next_version_id(
-    queried: dict[str, list[VersionEntry]], current_version_id: int
-) -> int:
-    return max(
-        (entry.id for entries in queried.values() for entry in entries),
-        default=current_version_id,
-    )
-
-
-def collections_to_publish(
-    changed: dict[str, list[VersionEntry]], destination: pathlib.Path
-) -> set[str]:
-    return set(changed) | missing_collections(destination)
 
 
 def stage_collections(
@@ -340,7 +331,7 @@ def publish_staged_paths(
 
 def stage_and_publish_batch(
     state: FeedState,
-    changed: dict[str, list[VersionEntry]],
+    entries: dict[str, list[VersionEntry]],
     new_cursor: int,
     destination: pathlib.Path,
     base_url: str,
@@ -351,31 +342,31 @@ def stage_and_publish_batch(
         staging = pathlib.Path(tmp)
         positions = dict(state.feeds)
         staged_paths: list[pathlib.Path] = []
-        for name, entries in changed.items():
+        for name, versions in entries.items():
             feed_paths, positions[name] = stage_feed(
-                entries, name, state.feeds[name], destination, staging, base_url
+                versions, name, state.feeds[name], destination, staging, base_url
             )
             staged_paths.extend(feed_paths)
 
         staged_paths.extend(
             stage_collections(
-                collections_to_publish(changed, destination),
+                entries.keys() | missing_collections(destination),
                 positions,
                 staging,
                 base_url,
             )
         )
 
+        new_state = FeedState(version_id=new_cursor, feeds=positions)
         staged_state = staging / STATE_FILE_NAME
         staged_state.write_text(
-            FeedState(version_id=new_cursor, feeds=positions).model_dump_json(indent=2)
-            + "\n",
+            new_state.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
         )
         publish_staged_paths(staged_paths, staging, destination)
         staged_state.replace(destination / STATE_FILE_NAME)
 
-    return FeedState(version_id=new_cursor, feeds=positions)
+    return new_state
 
 
 def generate_feeds(
@@ -389,19 +380,29 @@ def generate_feeds(
         raise ValueError("batch_size must be positive")
 
     destination = pathlib.Path(output_directory)
-    destination.mkdir(parents=True, exist_ok=True)
     state = load_state(destination)
-
-    while True:
-        queried = new_versions(bluecore_db, state.version_id, batch_size)
-        if not any(queried.values()) and not missing_collections(destination):
-            return state.version_id
-
-        changed = changed_feeds(queried)
-        state = stage_and_publish_batch(
-            state,
-            changed,
-            next_version_id(queried, state.version_id),
-            destination,
-            base_url,
+    cutoff = get_version_cutoff(bluecore_db)
+    if cutoff is None:
+        logger.warning(
+            "BCDB publication deferred because the versions table is busy. Cursor remains at %s.",
+            state.version_id,
         )
+        return state.version_id
+
+    destination.mkdir(parents=True, exist_ok=True)
+    while state.version_id < cutoff:
+        entries = new_versions(bluecore_db, state.version_id, cutoff, batch_size)
+        # If the remaining range only has holes or non-feed versions, the query
+        # returns no rows and it is safe to finish at the cutoff.
+        new_cursor = max(
+            (versions[-1].id for versions in entries.values()), default=cutoff
+        )
+        state = stage_and_publish_batch(
+            state, entries, new_cursor, destination, base_url
+        )
+
+    if missing_collections(destination):
+        state = stage_and_publish_batch(
+            state, {}, state.version_id, destination, base_url
+        )
+    return state.version_id

@@ -131,9 +131,16 @@ JSON output when the source files have already been renamed or removed, and
 finishes any interrupted source cleanup. Missing inputs without completed output
 still fail collection.
 
-The BCDB producer skips versions with a NULL `created_at`, logging the version
-ID rather than inventing a publication timestamp. Its version checkpoint still
-advances past those rows, allowing later versions to publish.
+The BCDB producer saves a single version cursor in `feed-state.json`. At the
+start of a run it briefly takes a PostgreSQL `SHARE` lock on `versions` and
+reads the highest committed ID. It releases the lock before publishing in
+ID order through that cutoff. This relies on the ascending `CACHE 1` sequence
+assigning version IDs during inserts.
+
+If the table is busy, BCDB retries after 1, 2, and 4 seconds. If the lock is
+still unavailable, it logs the deferral and resumes from the saved cursor on a
+later run. Versions with a NULL `created_at` are logged and skipped as the
+cursor advances.
 
 ## 📊 DAG run reports
 A DAG that reports on its run writes the report to the reports volume, one

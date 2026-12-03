@@ -1,9 +1,11 @@
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
+from psycopg.errors import InsufficientPrivilege, LockNotAvailable
 from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import OperationalError
 
 from ils_middleware.tasks import bcdb_activity_streams as feeds
 
@@ -18,87 +20,73 @@ def version_entry(index: int, *, is_first: bool = False) -> feeds.VersionEntry:
     )
 
 
-def test_new_versions_uses_correlated_not_exists(monkeypatch):
-    statements = []
+def test_new_versions_queries_only_the_bounded_id_range(mocker):
+    mocker.patch.object(feeds, "get_engine")
+    session = mocker.patch.object(feeds, "Session").return_value.__enter__.return_value
+    session.execute.return_value = []
 
-    class FakeSession:
-        def __init__(self, engine):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc_value, traceback):
-            pass
-
-        def execute(self, statement):
-            statements.append(statement)
-            return []
-
-    monkeypatch.setattr(feeds, "get_engine", lambda bluecore_db: object())
-    monkeypatch.setattr(feeds, "Session", FakeSession)
-
-    assert feeds.new_versions("postgresql://bluecore", 42) == {
-        "hubs": [],
-        "works": [],
-        "instances": [],
-    }
+    assert feeds.new_versions("postgresql://bluecore", 42, 100, batch_size=50) == {}
+    statement = session.execute.call_args.args[0]
     sql = str(
-        statements[0].compile(
+        statement.compile(
             dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
         )
     ).upper()
     assert "NOT (EXISTS" in sql
-    assert "GROUP BY" not in sql
     assert "VERSIONS.ID > 42" in sql
-    # Safety lag against ids whose writing transactions have not committed yet
-    assert "VERSIONS.CREATED_AT <" in sql
-    assert "VERSIONS.CREATED_AT IS NULL" in sql
-    # The full JSONB payload is never used by the feeds
+    assert "VERSIONS.ID <= 100" in sql
+    assert "ORDER BY VERSIONS.ID" in sql
+    assert "LIMIT 50" in sql
     assert "VERSIONS.DATA" not in sql
 
 
-def test_new_versions_applies_batch_limit(monkeypatch):
-    statements = []
-
-    class FakeSession:
-        def __init__(self, engine):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc_value, traceback):
-            pass
-
-        def execute(self, statement):
-            statements.append(statement)
-            return []
-
-    monkeypatch.setattr(feeds, "get_engine", lambda bluecore_db: object())
-    monkeypatch.setattr(feeds, "Session", FakeSession)
-    feeds.new_versions("postgresql://bluecore", 0, batch_size=50)
-
-    sql = str(
-        statements[0].compile(
-            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
-        )
-    ).upper()
-    assert "LIMIT 50" in sql
-
-
-@pytest.mark.parametrize("batch_size", [1, 10_000])
-@pytest.mark.parametrize("recent_age", [2, 5])
-def test_generate_feeds_does_not_skip_version_inside_safety_lag(
-    tmp_path, monkeypatch, caplog, batch_size, recent_age
+@pytest.mark.parametrize(
+    ("conflicts", "expected_cutoff", "delays"),
+    [(0, 17, []), (3, 17, [1, 2, 4]), (4, None, [1, 2, 4])],
+)
+def test_get_version_cutoff_retries_busy_table(
+    mocker, monkeypatch, conflicts, expected_cutoff, delays
 ):
-    now = datetime(2026, 12, 2, 12, tzinfo=UTC)
+    engine = mocker.patch.object(feeds, "get_engine").return_value
+    transaction = engine.begin.return_value
+    connection = transaction.__enter__.return_value
+    busy = OperationalError(None, None, LockNotAvailable("busy"))
+    connection.execute.side_effect = [busy] * conflicts + [None]
+    connection.scalar.return_value = 17
+    sleep = mocker.Mock()
+    monkeypatch.setattr(feeds.get_version_cutoff.retry, "sleep", sleep)
 
-    class FrozenClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now if tz is None else now.astimezone(tz)
+    assert feeds.get_version_cutoff("db") == expected_cutoff
 
+    attempts = conflicts + (expected_cutoff is not None)
+    assert engine.begin.call_count == attempts
+    assert transaction.__exit__.call_count == attempts
+    assert all(
+        str(call.args[0]) == "LOCK TABLE versions IN SHARE MODE NOWAIT"
+        for call in connection.execute.call_args_list
+    )
+    assert connection.scalar.call_count == (expected_cutoff is not None)
+    assert [call.args[0] for call in sleep.call_args_list] == delays
+
+
+def test_get_version_cutoff_surfaces_permission_errors(mocker, monkeypatch):
+    engine = mocker.patch.object(feeds, "get_engine").return_value
+    connection = engine.begin.return_value.__enter__.return_value
+    connection.execute.side_effect = OperationalError(
+        None, None, InsufficientPrivilege("access denied")
+    )
+    sleep = mocker.Mock()
+    monkeypatch.setattr(feeds.get_version_cutoff.retry, "sleep", sleep)
+
+    with pytest.raises(OperationalError, match="access denied"):
+        feeds.get_version_cutoff("db")
+
+    engine.begin.assert_called_once_with()
+    sleep.assert_not_called()
+
+
+@pytest.fixture
+def version_engine(monkeypatch):
     engine = create_engine("sqlite://")
     with engine.begin() as connection:
         connection.execute(
@@ -106,48 +94,120 @@ def test_generate_feeds_does_not_skip_version_inside_safety_lag(
         )
         connection.execute(
             text(
-                "CREATE TABLE versions (id INTEGER, resource_id INTEGER, "
+                "CREATE TABLE versions (id INTEGER PRIMARY KEY, resource_id INTEGER, "
                 "keycloak_user_id TEXT, created_at DATETIME)"
             )
         )
         connection.execute(
             text(
                 "INSERT INTO resource_base VALUES "
-                "(1, 'works', 'urn:work:1'), (2, 'instances', 'urn:instance:2')"
+                "(1, 'works', 'urn:work:1'), (2, 'instances', 'urn:instance:2'), "
+                "(3, 'other_resources', 'urn:other:3')"
             )
         )
-        connection.execute(
-            text(
-                "INSERT INTO versions VALUES "
-                "(98, 1, NULL, NULL), "
-                "(99, 1, NULL, '2026-12-02 11:50:00'), "
-                "(100, 1, NULL, :recent), "
-                "(101, 2, NULL, '2026-12-02 11:50:00')"
-            ),
-            {
-                "recent": (now - timedelta(minutes=recent_age)).strftime(
-                    "%Y-%m-%d %H:%M:%S.%f"
-                )
-            },
-        )
+
+    def read_cutoff(_):
+        with engine.connect() as connection:
+            return connection.scalar(text("SELECT COALESCE(MAX(id), 0) FROM versions"))
 
     monkeypatch.setattr(feeds, "get_engine", lambda _: engine)
-    monkeypatch.setattr(feeds, "datetime", FrozenClock)
+    monkeypatch.setattr(feeds, "get_version_cutoff", read_cutoff)
+    yield engine
+    engine.dispose()
 
-    assert feeds.generate_feeds("db", str(tmp_path), batch_size=batch_size) == 99
-    assert feeds.load_state(tmp_path).version_id == 99
-    assert "Skipping version 98" in caplog.text
-    now += timedelta(minutes=10)
-    assert feeds.generate_feeds("db", str(tmp_path), batch_size=batch_size) == 101
-    assert feeds.generate_feeds("db", str(tmp_path), batch_size=batch_size) == 101
 
-    works = feeds.load_page(feeds.page_path(tmp_path / "works", 1))
-    instances = feeds.load_page(feeds.page_path(tmp_path / "instances", 1))
-    assert [item.id for item in works.orderedItems] == [
-        "urn:bluecore:version:99",
-        "urn:bluecore:version:100",
+def test_generate_feeds_defers_until_pending_version_can_be_published_in_order(
+    tmp_path, version_engine, monkeypatch, mocker, caplog
+):
+    insert = text("INSERT INTO versions VALUES (:id, 1, NULL, '2026-12-02 11:50:00')")
+    with version_engine.begin() as connection:
+        connection.execute(insert, {"id": 1})
+    assert feeds.generate_feeds("db", str(tmp_path)) == 1
+
+    manifest = tmp_path / feeds.STATE_FILE_NAME
+    page = feeds.page_path(tmp_path / "works", 1)
+    published = {path: path.read_bytes() for path in (manifest, page)}
+    with version_engine.begin() as connection:
+        connection.execute(insert, {"id": 3})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feeds, "get_version_cutoff", lambda _: None)
+        query = mocker.Mock()
+        patch.setattr(feeds, "new_versions", query)
+        assert feeds.generate_feeds("db", str(tmp_path)) == 1
+        query.assert_not_called()
+
+    assert "BCDB publication deferred" in caplog.text
+    assert {path: path.read_bytes() for path in published} == published
+    with version_engine.begin() as connection:
+        connection.execute(insert, {"id": 2})
+
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 3
+    assert [item.id for item in feeds.load_page(page).orderedItems] == [
+        "urn:bluecore:version:1",
+        "urn:bluecore:version:2",
+        "urn:bluecore:version:3",
     ]
-    assert [item.id for item in instances.orderedItems] == ["urn:bluecore:version:101"]
+
+
+def test_generate_feeds_keeps_one_cutoff_across_batches(
+    tmp_path, version_engine, monkeypatch
+):
+    insert = text("INSERT INTO versions VALUES (:id, 1, NULL, '2026-12-02 11:50:00')")
+    with version_engine.begin() as connection:
+        connection.execute(insert, [{"id": 1}, {"id": 3}])
+    publish_batch = feeds.stage_and_publish_batch
+
+    def publish_and_insert_later_version(state, entries, cursor, destination, base_url):
+        new_state = publish_batch(state, entries, cursor, destination, base_url)
+        if cursor == 1:
+            with version_engine.begin() as connection:
+                connection.execute(insert, {"id": 4})
+        return new_state
+
+    monkeypatch.setattr(
+        feeds, "stage_and_publish_batch", publish_and_insert_later_version
+    )
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 3
+    page = feeds.page_path(tmp_path / "works", 1)
+    assert [item.id for item in feeds.load_page(page).orderedItems] == [
+        "urn:bluecore:version:1",
+        "urn:bluecore:version:3",
+    ]
+
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 4
+    assert feeds.load_page(page).orderedItems[-1].id == "urn:bluecore:version:4"
+
+
+def test_generate_feeds_retries_batch_after_manifest_write_fails(
+    tmp_path, version_engine, monkeypatch
+):
+    insert = text("INSERT INTO versions VALUES (:id, 1, NULL, '2026-12-02 11:50:00')")
+    with version_engine.begin() as connection:
+        connection.execute(insert, {"id": 1})
+    assert feeds.generate_feeds("db", str(tmp_path)) == 1
+
+    with version_engine.begin() as connection:
+        connection.execute(insert, {"id": 2})
+    replace_path = Path.replace
+
+    def fail_manifest_replace(path, target):
+        if target == tmp_path / feeds.STATE_FILE_NAME:
+            raise OSError("manifest replace failed")
+        return replace_path(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_manifest_replace)
+        with pytest.raises(OSError, match="manifest replace failed"):
+            feeds.generate_feeds("db", str(tmp_path))
+    assert feeds.load_state(tmp_path).version_id == 1
+
+    assert feeds.generate_feeds("db", str(tmp_path)) == 2
+    page = feeds.load_page(feeds.page_path(tmp_path / "works", 1))
+    assert [item.id for item in page.orderedItems] == [
+        "urn:bluecore:version:1",
+        "urn:bluecore:version:2",
+    ]
 
 
 def test_stage_feed_limits_pages_and_links_them(tmp_path):
@@ -255,123 +315,36 @@ def test_stage_feed_appends_without_changing_full_pages(tmp_path):
     assert feeds.page_path(destination / "works", 1).read_text() == first_page_before
 
 
-def test_generate_feeds_publishes_then_advances_cursors(tmp_path, monkeypatch):
-    query_count = 0
-
-    def new_versions(bluecore_db, current_cursor, batch_size=None):
-        nonlocal query_count
-        query_count += 1
-        assert batch_size == 10_000
-        if query_count == 1:
-            assert current_cursor == 0
-            return {"hubs": [], "works": [version_entry(1)], "instances": []}
-        assert current_cursor == 1
-        return {"hubs": [], "works": [], "instances": []}
-
-    monkeypatch.setattr(feeds, "new_versions", new_versions)
-
-    result = feeds.generate_feeds(
-        "postgresql://bluecore", str(tmp_path), "https://example.test"
-    )
-
-    assert result == 1
-    assert query_count == 2
-    state = feeds.load_state(tmp_path)
-    assert state.version_id == 1
-    assert state.feeds["works"] == feeds.FeedPosition(page=1, count=1)
-    collection = feeds.ActivityStreamsCollection.model_validate_json(
-        (tmp_path / "works/feed.json").read_text()
-    )
-    assert collection.totalItems == 1
-    assert (
-        feeds.load_page(feeds.page_path(tmp_path / "works", 1)).orderedItems[0].id
-        == "urn:bluecore:version:1"
-    )
-
-
-def test_generate_feeds_skips_undated_versions_and_advances_state(
-    tmp_path, monkeypatch, caplog
+def test_generate_feeds_skips_undated_and_non_feed_versions(
+    tmp_path, version_engine, caplog
 ):
-    batches = [
-        {
-            "hubs": [],
-            "works": [replace(version_entry(1), created_at=None)],
-            "instances": [],
-        },
-        {"hubs": [], "works": [version_entry(2)], "instances": []},
-        {
-            "hubs": [],
-            "works": [replace(version_entry(3), created_at=None)],
-            "instances": [],
-        },
-        {"hubs": [], "works": [], "instances": []},
-    ]
-    cursors = []
+    with version_engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO versions VALUES "
+                "(1, 1, NULL, NULL), "
+                "(2, 1, NULL, '2026-12-02 11:50:00'), "
+                "(3, 1, NULL, NULL), "
+                "(4, 3, NULL, NULL)"
+            )
+        )
 
-    def new_versions(bluecore_db, after_id, batch_size):
-        cursors.append(after_id)
-        return batches.pop(0)
-
-    monkeypatch.setattr(feeds, "new_versions", new_versions)
-
-    assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 3
-    assert cursors == [0, 1, 2, 3]
-    assert feeds.load_state(tmp_path).version_id == 3
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 4
+    assert feeds.load_state(tmp_path).version_id == 4
     page = feeds.load_page(feeds.page_path(tmp_path / "works", 1))
     assert [item.id for item in page.orderedItems] == ["urn:bluecore:version:2"]
     assert "Skipping version 1" in caplog.text
     assert "Skipping version 3" in caplog.text
 
 
-def test_generate_feeds_processes_bounded_batches(tmp_path, monkeypatch):
-    batches = [
-        {"hubs": [], "works": [version_entry(1)], "instances": []},
-        {"hubs": [], "works": [version_entry(2)], "instances": []},
-        {"hubs": [], "works": [], "instances": []},
-    ]
-
-    def new_versions(bluecore_db, after_id, batch_size):
-        assert batch_size == 1
-        batch = batches.pop(0)
-        if batch["works"]:
-            assert batch["works"][0].id == after_id + 1
-        return batch
-
-    monkeypatch.setattr(feeds, "new_versions", new_versions)
-
-    assert (
-        feeds.generate_feeds("postgresql://bluecore", str(tmp_path), batch_size=1) == 2
-    )
-    assert feeds.load_state(tmp_path).version_id == 2
-    assert (
-        feeds.load_page(feeds.page_path(tmp_path / "works", 1))
-        .orderedItems[0]
-        .id.endswith(":1")
-    )
-    assert (
-        feeds.load_page(feeds.page_path(tmp_path / "works", 1))
-        .orderedItems[1]
-        .id.endswith(":2")
-    )
-
-
 def test_generate_feeds_backfills_missing_collections_without_changes(
-    tmp_path, monkeypatch
+    tmp_path, version_engine
 ):
     (tmp_path / feeds.STATE_FILE_NAME).write_text(
         feeds.FeedState().model_dump_json(), encoding="utf-8"
     )
-    monkeypatch.setattr(
-        feeds,
-        "new_versions",
-        lambda bluecore_db, current_cursor, batch_size=None: {
-            "hubs": [],
-            "works": [],
-            "instances": [],
-        },
-    )
 
-    assert feeds.generate_feeds("postgresql://bluecore", str(tmp_path)) == 0
+    assert feeds.generate_feeds("db", str(tmp_path)) == 0
 
     for name in feeds.RESOURCE_TYPES:
         collection = feeds.ActivityStreamsCollection.model_validate_json(
