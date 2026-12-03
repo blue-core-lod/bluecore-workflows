@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 
 from ils_middleware.tasks import bfdb_activity_streams
 from ils_middleware.tasks.bfdb.schema.schema_feed import FeedItem
@@ -385,17 +386,15 @@ def test_get_last_cursor_returns_latest_cursor(tmp_path):
     )
 
 
-def test_save_cursor_only_advances_existing_cursor(tmp_path):
+def test_save_cursors_only_advances_existing_cursor(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'bluecore.db'}"
     engine = create_test_engine(database_url)
     with engine.begin() as connection:
         connection.execute(text(CREATE_CURSOR_TABLE))
     engine.dispose()
 
-    bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-10")
-    bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-12")
-    bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-12")
-    bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-11")
+    for cursor in ("2026-09-10", "2026-09-12", "2026-09-12", "2026-09-11"):
+        bfdb_activity_streams.save_cursors(database_url, [("bfdb_works", cursor)])
 
     engine = create_test_engine(database_url)
     with engine.connect() as connection:
@@ -405,6 +404,65 @@ def test_save_cursor_only_advances_existing_cursor(tmp_path):
     engine.dispose()
 
     assert rows == [("bfdb_works", "2026-09-12")]
+
+
+def test_commit_feed_cursors_rolls_back_all_updates_when_one_fails(tmp_path):
+    database_url = f"sqlite:///{tmp_path / 'bluecore.db'}"
+    engine = create_test_engine(database_url)
+    original_cursors = {
+        "bfdb_hubs": "2026-09-10",
+        "bfdb_instances": "2026-09-10",
+        "bfdb_works": "2026-09-12",
+    }
+    with engine.begin() as connection:
+        connection.execute(text(CREATE_CURSOR_TABLE))
+        connection.execute(
+            text(
+                'INSERT INTO activity_streams_cursor (cursor_name, "cursor") '
+                "VALUES (:cursor_name, :cursor)"
+            ),
+            [
+                {"cursor_name": name, "cursor": cursor}
+                for name, cursor in original_cursors.items()
+            ],
+        )
+        connection.execute(
+            text("""
+                CREATE TRIGGER reject_instance_cursor
+                BEFORE INSERT ON activity_streams_cursor
+                WHEN NEW.cursor_name = 'bfdb_instances'
+                BEGIN
+                    SELECT RAISE(ABORT, 'cursor write failed');
+                END
+                """)
+        )
+    downloads = [
+        {"files": [], "cursor_name": name, "cursor": "2026-09-11"}
+        for name in original_cursors
+    ]
+
+    with pytest.raises(IntegrityError, match="cursor write failed"):
+        bfdb_activity_streams.commit_feed_cursors(database_url, downloads, [])
+
+    with engine.begin() as connection:
+        rows = connection.execute(
+            text('SELECT cursor_name, "cursor" FROM activity_streams_cursor')
+        ).all()
+        assert dict(rows) == original_cursors
+        connection.execute(text("DROP TRIGGER reject_instance_cursor"))
+
+    bfdb_activity_streams.commit_feed_cursors(database_url, downloads, [])
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text('SELECT cursor_name, "cursor" FROM activity_streams_cursor')
+        ).all()
+        assert dict(rows) == {
+            "bfdb_hubs": "2026-09-11",
+            "bfdb_instances": "2026-09-11",
+            "bfdb_works": "2026-09-12",
+        }
+    engine.dispose()
 
 
 def test_get_last_cursor_without_rows(tmp_path):

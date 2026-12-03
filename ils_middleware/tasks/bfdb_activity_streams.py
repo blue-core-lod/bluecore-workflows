@@ -145,22 +145,23 @@ def get_last_cursor(bluecore_db: str, cursor_name: str) -> str:
     wait=wait_exponential(multiplier=1, min=1, max=4),
     reraise=True,
 )
-def save_cursor(bluecore_db: str, cursor_name: str, cursor: str) -> None:
-    """Save a feed's YYYY-MM-DD cursor only if it advances the stored date."""
-    engine = get_engine(bluecore_db)
-    session_maker = sessionmaker(bind=engine)
-    with session_maker() as session:
-        stmt = insert(ActivityStreamsCursor).values(
-            cursor_name=cursor_name, cursor=cursor
-        )
-        session.execute(
-            stmt.on_conflict_do_update(
-                index_elements=["cursor_name"],
-                set_={"cursor": stmt.excluded.cursor},
-                where=stmt.excluded.cursor > ActivityStreamsCursor.cursor,
+def save_cursors(bluecore_db: str, cursors: list[tuple[str, str]]) -> None:
+    """Commit YYYY-MM-DD cursor proposals together, advancing stored dates only."""
+    if not cursors:
+        return
+    with get_engine(bluecore_db).begin() as connection:
+        # Concurrent attempts acquire cursor row locks in the same order.
+        for cursor_name, cursor in sorted(cursors):
+            stmt = insert(ActivityStreamsCursor).values(
+                cursor_name=cursor_name, cursor=cursor
             )
-        )
-        session.commit()
+            connection.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["cursor_name"],
+                    set_={"cursor": stmt.excluded.cursor},
+                    where=stmt.excluded.cursor > ActivityStreamsCursor.cursor,
+                )
+            )
 
 
 def process_activity_stream_feed(
@@ -196,8 +197,9 @@ def commit_feed_cursors(
         raise ValueError(
             f"Load errors; keeping downloads and cursors unchanged: {errors}"
         )
-    for feed in feed_downloads:
-        save_cursor(bluecore_db, feed["cursor_name"], feed["cursor"])
+    save_cursors(
+        bluecore_db, [(feed["cursor_name"], feed["cursor"]) for feed in feed_downloads]
+    )
 
 
 def ingest_activity_stream_feed(
