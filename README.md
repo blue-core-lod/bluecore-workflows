@@ -121,7 +121,7 @@ Instances or Hubs listed in a CSV. Trigger it from the Airflow UI with:
 The BFDB consumer requires seeded `bfdb_works`, `bfdb_instances`, and
 `bfdb_hubs` cursors in `activity_streams_cursor`. It loads downloads as JSON-LD,
 including the feed-specific `.work`, `.instance`, and `.hub` files. Cursors
-advance only after all mapped load batches succeed without file errors.
+move forward only after all mapped load batches succeed without file errors.
 Failed runs retain their downloads and cursors for investigation and replay;
 successful runs delete their downloads and empty run directory. Retrying this
 cleanup skips files that were already deleted. Only one BFDB run is active at

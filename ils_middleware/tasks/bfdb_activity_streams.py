@@ -146,18 +146,20 @@ def get_last_cursor(bluecore_db: str, cursor_name: str) -> str:
     reraise=True,
 )
 def save_cursor(bluecore_db: str, cursor_name: str, cursor: str) -> None:
+    """Save a feed's YYYY-MM-DD cursor only if it advances the stored date."""
     engine = get_engine(bluecore_db)
     session_maker = sessionmaker(bind=engine)
     with session_maker() as session:
-        stmt = (
-            insert(ActivityStreamsCursor)
-            .values(cursor_name=cursor_name, cursor=cursor)
-            .on_conflict_do_update(
+        stmt = insert(ActivityStreamsCursor).values(
+            cursor_name=cursor_name, cursor=cursor
+        )
+        session.execute(
+            stmt.on_conflict_do_update(
                 index_elements=["cursor_name"],
-                set_={"cursor": cursor},
+                set_={"cursor": stmt.excluded.cursor},
+                where=stmt.excluded.cursor > ActivityStreamsCursor.cursor,
             )
         )
-        session.execute(stmt)
         session.commit()
 
 

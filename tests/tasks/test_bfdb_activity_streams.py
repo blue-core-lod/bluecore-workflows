@@ -385,7 +385,7 @@ def test_get_last_cursor_returns_latest_cursor(tmp_path):
     )
 
 
-def test_save_cursor_overwrites_existing_cursor(tmp_path):
+def test_save_cursor_only_advances_existing_cursor(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'bluecore.db'}"
     engine = create_test_engine(database_url)
     with engine.begin() as connection:
@@ -394,6 +394,8 @@ def test_save_cursor_overwrites_existing_cursor(tmp_path):
 
     bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-10")
     bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-12")
+    bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-12")
+    bfdb_activity_streams.save_cursor(database_url, "bfdb_works", "2026-09-11")
 
     engine = create_test_engine(database_url)
     with engine.connect() as connection:
