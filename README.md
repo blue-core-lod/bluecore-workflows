@@ -153,8 +153,10 @@ JSON output when the source files have already been renamed or removed, and
 finishes any interrupted source cleanup. Missing inputs without completed output
 still fail collection.
 
-The BCDB producer saves a single version cursor in `feed-state.json`. At the
-start of a run it briefly takes a PostgreSQL `SHARE` lock on `versions` and
+The BCDB producer saves a single version cursor in `feed-state.json`.
+Standalone Compose stores the cursor and feeds in `./uploads/bcdb` through
+the shared `/opt/airflow/uploads` mount. At the start of a run the producer
+briefly takes a PostgreSQL `SHARE` lock on `versions` and
 reads the highest committed ID. It releases the lock before publishing in
 ID order through that cutoff. This relies on the ascending `CACHE 1` sequence
 assigning version IDs during inserts.

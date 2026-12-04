@@ -229,6 +229,48 @@ def test_generate_feeds_retries_batch_after_manifest_write_fails(
     ]
 
 
+def test_interrupted_rollover_keeps_existing_feed_links_valid(
+    tmp_path, version_engine, monkeypatch
+):
+    insert = text("INSERT INTO versions VALUES (:id, 1, NULL, '2026-12-02 11:50:00')")
+    with version_engine.begin() as connection:
+        connection.execute(insert, [{"id": i} for i in range(1, 101)])
+    assert feeds.generate_feeds("db", str(tmp_path)) == 100
+
+    feed_dir = tmp_path / "works"
+    tail = feeds.page_path(feed_dir, 1)
+    next_page = feeds.page_path(feed_dir, 2)
+    last_page = feeds.page_path(feed_dir, 3)
+    collection = feed_dir / "feed.json"
+    original_collection = collection.read_bytes()
+    with version_engine.begin() as connection:
+        connection.execute(insert, [{"id": i} for i in range(101, 202)])
+
+    replace_path = Path.replace
+
+    def interrupt_rollover(path, target):
+        if target == next_page:
+            raise OSError("page publication interrupted")
+        return replace_path(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt_rollover)
+        with pytest.raises(OSError, match="page publication interrupted"):
+            feeds.generate_feeds("db", str(tmp_path))
+
+    assert feeds.load_page(tail).next is None
+    assert not next_page.exists()
+    assert last_page.is_file()
+    assert collection.read_bytes() == original_collection
+    assert feeds.load_state(tmp_path).version_id == 100
+
+    assert feeds.generate_feeds("db", str(tmp_path)) == 201
+    assert feeds.load_page(tail).next == feeds.load_page(next_page).id
+    assert feeds.load_page(next_page).next == feeds.load_page(last_page).id
+    assert feeds.load_page(last_page).next is None
+    assert feeds.load_state(tmp_path).pending_publication is None
+
+
 def test_stage_feed_limits_pages_and_links_them(tmp_path):
     staging = tmp_path / "staging"
     paths, position = feeds.stage_feed(

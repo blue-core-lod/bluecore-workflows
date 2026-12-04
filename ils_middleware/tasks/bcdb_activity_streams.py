@@ -378,7 +378,8 @@ def stage_and_publish_batch(
                     base_url,
                     published_at=publication.published_at,
                 )
-                staged_paths.extend(feed_paths)
+                # Publish successors before linking to them from the existing tail.
+                staged_paths.extend(reversed(feed_paths))
 
         staged_paths.extend(
             stage_collections(
