@@ -42,7 +42,7 @@ def _feed_payload(
     return {
         "id": feed_url,
         "type": "OrderedCollectionPage",
-        "partOf": "https://id.loc.gov/resources/works/activitystreams/feed.json",
+        "partOf": feed_url.rsplit("/", 1)[0],
         "next": next_url,
         "orderedItems": [
             {
@@ -56,11 +56,22 @@ def _feed_payload(
 
 
 def _feed_request_url(url: str) -> str:
-    return bfdb_activity_streams._translate_url(url)
+    return url.removesuffix(".json").replace("http://", "https://", 1) + ".json"
 
 
 def _object_request_url(url: str) -> str:
-    return bfdb_activity_streams._translate_url(url, "bibframe.json")
+    return _feed_request_url(url).removesuffix(".json") + ".bibframe.json"
+
+
+def _bibframe_document(url: str, resource_class: str = "Work") -> bytes:
+    return json.dumps(
+        [
+            {
+                "@id": url.removesuffix(".json").replace("https://", "http://", 1),
+                "@type": f"http://id.loc.gov/ontologies/bibframe/{resource_class}",
+            }
+        ]
+    ).encode()
 
 
 def test_ingest_activity_stream_feed_downloads_item_objects(mocker, tmp_path):
@@ -75,7 +86,7 @@ def test_ingest_activity_stream_feed_downloads_item_objects(mocker, tmp_path):
         if url == _feed_request_url(feed_url):
             return MockHTTPXResponse(payload=feed_payload)
         if url == _object_request_url(object_url):
-            return MockHTTPXResponse(content=b'{"id": "123456"}')
+            return MockHTTPXResponse(content=_bibframe_document(object_url))
         raise AssertionError(f"Unexpected URL {url}")
 
     mocker.patch.object(bfdb_activity_streams.uuid, "uuid4", return_value=run_uuid)
@@ -98,7 +109,7 @@ def test_ingest_activity_stream_feed_downloads_item_objects(mocker, tmp_path):
     run_path = tmp_path / run_id
     assert downloaded_files == [str(run_path / "123456.work")]
     assert newest_published == "2026-09-11"
-    assert (run_path / "123456.work").read_bytes() == b'{"id": "123456"}'
+    assert (run_path / "123456.work").read_bytes() == _bibframe_document(object_url)
 
 
 def test_ingest_activity_stream_feed_requires_published_date(mocker, tmp_path):
@@ -116,6 +127,62 @@ def test_ingest_activity_stream_feed_requires_published_date(mocker, tmp_path):
         bfdb_activity_streams.ingest_activity_stream_feed(
             feed_url, "run", "works", "2026-09-10", "2026-09-14", str(tmp_path)
         )
+
+
+def test_ingest_rejects_non_lc_feed_before_requesting_it(mocker, tmp_path):
+    get = mocker.patch.object(bfdb_activity_streams.httpx, "get")
+    with pytest.raises(ValueError, match="Unexpected LC activity stream URL"):
+        bfdb_activity_streams.ingest_activity_stream_feed(
+            "https://example.test/resources/works/activitystreams/feed/1",
+            "run",
+            "works",
+            "2026-09-10",
+            "2026-09-14",
+            str(tmp_path),
+        )
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("type", "OrderedCollection", "Expected an OrderedCollectionPage"),
+        (
+            "id",
+            "http://id.loc.gov/resources/works/activitystreams/feed/2",
+            "Unexpected LC",
+        ),
+        (
+            "partOf",
+            "http://id.loc.gov/resources/hubs/activitystreams/feed",
+            "Unexpected LC",
+        ),
+        (
+            "next",
+            "https://example.test/resources/works/activitystreams/feed/2",
+            "Unexpected LC",
+        ),
+        (
+            "next",
+            "http://id.loc.gov/resources/works/activitystreams/feed/1.json",
+            "Repeated LC",
+        ),
+    ],
+)
+def test_ingest_rejects_invalid_lc_pages(mocker, tmp_path, field, value, error):
+    url = "https://id.loc.gov/resources/works/activitystreams/feed/1"
+    payload = _feed_payload(url, [])
+    payload[field] = value
+    get = mocker.patch.object(
+        bfdb_activity_streams.httpx, "get", return_value=MockHTTPXResponse(payload)
+    )
+
+    with pytest.raises(ValueError, match=error):
+        bfdb_activity_streams.ingest_activity_stream_feed(
+            url, "run", "works", "2026-09-10", "2026-09-14", str(tmp_path)
+        )
+
+    get.assert_called_once_with(url + ".json")
 
 
 def test_ingest_activity_stream_feed_defaults_to_shared_uploads(mocker):
@@ -199,7 +266,10 @@ def test_fetch_feed_retries_transient_http_errors(mocker):
         bfdb_activity_streams, "wait_exponential", return_value=lambda _: 0
     )
 
-    feed = bfdb_activity_streams._fetch_feed(url)
+    feed = bfdb_activity_streams._fetch_feed(
+        "/resources/works/activitystreams/feed/1",
+        "/resources/works/activitystreams/feed",
+    )
 
     assert feed.id == url
     assert get.call_count == 2
@@ -211,10 +281,14 @@ def test_download_feed_item_retries_transient_http_errors(mocker, tmp_path):
         published="2026-09-15",
         object={"id": "http://id.loc.gov/resources/works/1", "type": ["Object"]},
     )
+    content = _bibframe_document(item.object.id)
     get = mocker.patch.object(
         bfdb_activity_streams.httpx,
         "get",
-        side_effect=[httpx.ConnectError("temporary"), MockHTTPXResponse(content=b"ok")],
+        side_effect=[
+            httpx.ConnectError("temporary"),
+            MockHTTPXResponse(content=content),
+        ],
     )
     mocker.patch.object(
         bfdb_activity_streams, "wait_exponential", return_value=lambda _: 0
@@ -224,8 +298,45 @@ def test_download_feed_item_retries_transient_http_errors(mocker, tmp_path):
         item.object.id, "works", tmp_path, set()
     )
 
-    assert path.read_bytes() == b"ok"
+    assert path.read_bytes() == content
     assert get.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"[]",
+        _bibframe_document("http://id.loc.gov/resources/works/other"),
+        _bibframe_document("http://id.loc.gov/resources/works/1", "Instance"),
+    ],
+)
+def test_download_rejects_graph_without_expected_work(mocker, tmp_path, content):
+    mocker.patch.object(
+        bfdb_activity_streams.httpx,
+        "get",
+        return_value=MockHTTPXResponse(content=content),
+    )
+
+    with pytest.raises(ValueError, match="missing the expected work"):
+        bfdb_activity_streams._download_feed_item(
+            "http://id.loc.gov/resources/works/1", "works", tmp_path, set()
+        )
+
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.test/resources/works/1",
+        "https://id.loc.gov/resources/instances/1",
+    ],
+)
+def test_download_rejects_resources_outside_lc_feed(mocker, tmp_path, url):
+    get = mocker.patch.object(bfdb_activity_streams.httpx, "get")
+    with pytest.raises(ValueError, match="Unexpected LC activity stream URL"):
+        bfdb_activity_streams._download_feed_item(url, "works", tmp_path, set())
+    get.assert_not_called()
 
 
 def test_ingest_activity_stream_feed_skips_outside_cursor_window(mocker, tmp_path):
@@ -248,7 +359,7 @@ def test_ingest_activity_stream_feed_skips_outside_cursor_window(mocker, tmp_pat
         if url == _feed_request_url(feed_url):
             return MockHTTPXResponse(payload=feed_payload)
         if url == _object_request_url(current_url):
-            return MockHTTPXResponse(content=b'{"id": "current"}')
+            return MockHTTPXResponse(content=_bibframe_document(current_url))
         raise AssertionError(f"Unexpected URL {url}")
 
     mocker.patch.object(bfdb_activity_streams.httpx, "get", side_effect=mock_get)
@@ -321,8 +432,8 @@ def test_ingest_activity_stream_feed_ignores_1969_sentinel(mocker, tmp_path):
         if url == _feed_request_url(feed_url):
             return MockHTTPXResponse(payload=feed_payload)
         objects = {
-            _object_request_url(current_url): b'{"id": "current"}',
-            _object_request_url(after_stop_url): b'{"id": "after-stop"}',
+            _object_request_url(current_url): _bibframe_document(current_url),
+            _object_request_url(after_stop_url): _bibframe_document(after_stop_url),
         }
         if url in objects:
             return MockHTTPXResponse(content=objects[url])
@@ -375,8 +486,8 @@ def test_ingest_activity_stream_feed_follows_next_until_stale_pages(mocker, tmp_
         ),
     }
     objects = {
-        _object_request_url(newest_url): b'{"id": "newest"}',
-        _object_request_url(older_url): b'{"id": "older"}',
+        _object_request_url(newest_url): _bibframe_document(newest_url),
+        _object_request_url(older_url): _bibframe_document(older_url),
     }
 
     def mock_get(url: str):
@@ -689,7 +800,7 @@ def test_process_activity_stream_feed_defers_cursor_until_load_succeeds(
         if url == _feed_request_url(feed_url):
             return MockHTTPXResponse(payload=feed_payload)
         if url == _object_request_url(object_url):
-            return MockHTTPXResponse(content=b'{"id": "654321"}')
+            return MockHTTPXResponse(content=_bibframe_document(object_url))
         raise AssertionError(f"Unexpected URL {url}")
 
     mocker.patch.object(bfdb_activity_streams.httpx, "get", side_effect=mock_get)

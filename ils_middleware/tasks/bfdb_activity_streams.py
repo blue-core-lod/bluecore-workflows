@@ -1,6 +1,7 @@
 import json
 import logging
 import pathlib
+import re
 import shutil
 import stat
 import uuid
@@ -12,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from bluecore_models.models.activity_streams_cursor import ActivityStreamsCursor
+from bluecore_models.namespaces import BF, RDF
+from rdflib import Graph, URIRef
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
@@ -32,6 +35,7 @@ BFDB_DOWNLOAD_RETENTION = timedelta(days=7)
 BFDB_TIMEZONE = ZoneInfo("America/New_York")
 STALE_PAGE_LIMIT = 2
 RETRY_ATTEMPTS = 3
+LC_ORIGIN = "https://id.loc.gov"
 logger = logging.getLogger(__name__)
 
 FEED_FILE_SUFFIXES = {
@@ -108,7 +112,9 @@ def prune_expired_downloads(
             logger.warning("Could not remove expired BFDB run %s: %s", entry, error)
 
 
-def combine_downloads(feed_downloads: list[list[str]]) -> list[str]:
+def combine_downloads(
+    feed_downloads: list[list[str]], *, output_suffix: str = ".json"
+) -> list[str]:
     """Combine feed types per LC ID, reusing completed output on retries."""
     grouped: dict[tuple[pathlib.Path, str], list[pathlib.Path]] = {}
     for downloads in feed_downloads:
@@ -118,7 +124,7 @@ def combine_downloads(feed_downloads: list[list[str]]) -> list[str]:
 
     collected: list[str] = []
     for (parent, lc_id), paths in grouped.items():
-        combined_path = parent / f"{lc_id}.json"
+        combined_path = parent / f"{lc_id}{output_suffix}"
         if combined_path.is_file() and any(not path.exists() for path in paths):
             # Output is published atomically before any source is removed.
             for path in paths:
@@ -127,27 +133,18 @@ def combine_downloads(feed_downloads: list[list[str]]) -> list[str]:
             collected.append(str(combined_path))
             continue
         if len(paths) == 1:
-            collected.append(str(_ensure_json_suffix(paths[0])))
+            if paths[0] != combined_path:
+                paths[0].replace(combined_path)
+            collected.append(str(combined_path))
             continue
-        collected.append(str(_combine_json_arrays(parent, lc_id, paths)))
+        _combine_json_arrays(combined_path, paths)
+        collected.append(str(combined_path))
     return collected
 
 
-def _ensure_json_suffix(path: pathlib.Path) -> pathlib.Path:
-    """
-    Rename feed-suffixed downloads (.work/.instance/.hub) to .json so that
-    load_files recognizes them as JSON-LD instead of silently skipping them.
-    """
-    if path.suffix == ".json":
-        return path
-    json_path = path.with_suffix(".json")
-    path.replace(json_path)
-    return json_path
-
-
 def _combine_json_arrays(
-    parent: pathlib.Path, lc_id: str, paths: list[pathlib.Path]
-) -> pathlib.Path:
+    combined_path: pathlib.Path, paths: list[pathlib.Path]
+) -> None:
     combined: list[object] = []
     for path in paths:
         document = json.loads(path.read_text(encoding="utf-8"))
@@ -155,13 +152,11 @@ def _combine_json_arrays(
             raise TypeError(f"{path} does not contain a JSON array")
         combined.extend(document)
 
-    combined_path = parent / f"{lc_id}.json"
-    staged_path = parent / f".{lc_id}.json.tmp"
+    staged_path = combined_path.with_name(f".{combined_path.name}.tmp")
     staged_path.write_text(json.dumps(combined), encoding="utf-8")
     staged_path.replace(combined_path)
     for path in paths:
         path.unlink()
-    return combined_path
 
 
 def current_run_date() -> str:
@@ -231,17 +226,21 @@ def process_activity_stream_feed(
     }
 
 
+def require_successful_load(batch_errors: list[list[str]]) -> None:
+    errors = [name for batch in batch_errors for name in batch]
+    if errors:
+        raise ValueError(
+            f"Load errors; keeping downloads and cursors unchanged: {errors}"
+        )
+
+
 def commit_feed_cursors(
     bluecore_db: str,
     feed_downloads: list[FeedDownload],
     batch_errors: list[list[str]],
 ) -> None:
     """Advance cursors only after every downloaded file has loaded."""
-    errors = [name for batch in batch_errors for name in batch]
-    if errors:
-        raise ValueError(
-            f"Load errors; keeping downloads and cursors unchanged: {errors}"
-        )
+    require_successful_load(batch_errors)
     save_cursors(
         bluecore_db, [(feed["cursor_name"], feed["cursor"]) for feed in feed_downloads]
     )
@@ -266,15 +265,20 @@ def ingest_activity_stream_feed(
     used_file_names: set[str] = set()
     download_object_ids: list[str] = []
     newest_published: str | None = None
+    feed_root = f"/resources/{feed_name}/activitystreams/feed"
+    page_pattern = rf"{re.escape(feed_root)}/[1-9][0-9]*"
     next_url: str | None = url
-    visited_urls: set[str] = set()
+    visited_pages: set[str] = set()
     cursor_date = date.fromisoformat(cursor)
     window_end = date.fromisoformat(current_date)
     stale_pages = 0
 
-    while next_url and next_url not in visited_urls:
-        visited_urls.add(next_url)
-        feed = _fetch_feed(next_url)
+    while next_url is not None:
+        page_path = _lc_path(next_url, page_pattern)
+        if page_path in visited_pages:
+            raise ValueError(f"Repeated LC feed page: {next_url}")
+        visited_pages.add(page_path)
+        feed = _fetch_feed(page_path, feed_root)
         eligible_dates: list[date] = []
 
         for item in feed.orderedItems:
@@ -315,8 +319,20 @@ def ingest_activity_stream_feed(
     return download_paths, newest_published or ""
 
 
-def _translate_url(url: str, format: str = "json") -> str:
-    return url.replace("http://", "https://") + "." + format
+def _lc_path(url: str, expected_path: str) -> str:
+    """Accept LC identifiers while fetching their representations over HTTPS."""
+    parsed = urlparse(url)
+    path = parsed.path.removesuffix(".json")
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.netloc.lower() != "id.loc.gov"
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or re.fullmatch(expected_path, path) is None
+    ):
+        raise ValueError(f"Unexpected LC activity stream URL: {url}")
+    return path
 
 
 @retry(
@@ -325,10 +341,17 @@ def _translate_url(url: str, format: str = "json") -> str:
     wait=wait_exponential(multiplier=1, min=1, max=4),
     reraise=True,
 )
-def _fetch_feed(url: str) -> ActivityStreamsFeed:
-    response = httpx.get(_translate_url(url))
+def _fetch_feed(page_path: str, feed_root: str) -> ActivityStreamsFeed:
+    response = httpx.get(f"{LC_ORIGIN}{page_path}.json")
     response.raise_for_status()
-    return ActivityStreamsFeed.model_validate(response.json())
+    feed = ActivityStreamsFeed.model_validate(response.json())
+    if feed.type != "OrderedCollectionPage":
+        raise ValueError(f"Expected an OrderedCollectionPage for {page_path}")
+    _lc_path(feed.id, re.escape(page_path))
+    _lc_path(feed.partOf, re.escape(feed_root))
+    if feed.next is not None:
+        _lc_path(feed.next, rf"{re.escape(feed_root)}/[1-9][0-9]*")
+    return feed
 
 
 @retry(
@@ -340,11 +363,18 @@ def _fetch_feed(url: str) -> ActivityStreamsFeed:
 def _download_feed_item(
     url: str, feed_name: str, run_path: pathlib.Path, used_file_names: set[str]
 ) -> pathlib.Path:
-    response = httpx.get(_translate_url(url, "bibframe.json"))
+    resource_path = _lc_path(url, rf"/resources/{re.escape(feed_name)}/[A-Za-z0-9_-]+")
+    response = httpx.get(f"{LC_ORIGIN}{resource_path}.bibframe.json")
     response.raise_for_status()
-    file_path = run_path / _local_file_name(
-        url, FEED_FILE_SUFFIXES[feed_name], used_file_names
-    )
+    suffix = FEED_FILE_SUFFIXES[feed_name]
+    rdf_type = BF[suffix.title()]
+    graph = Graph().parse(data=response.content, format="json-ld")
+    if not any(
+        (URIRef(f"{scheme}://id.loc.gov{resource_path}"), RDF.type, rdf_type) in graph
+        for scheme in ("http", "https")
+    ):
+        raise ValueError(f"LC response for {url} is missing the expected {suffix}")
+    file_path = run_path / _local_file_name(resource_path, suffix, used_file_names)
     file_path.write_bytes(response.content)
     return file_path
 

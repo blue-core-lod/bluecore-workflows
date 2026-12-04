@@ -490,22 +490,24 @@ def test_load_cbd_files_json_lines_hubs_context(mocker, tmp_path):
         _assert_hub_prefixes_resolved(graph, hub_id)
 
 
-def test_load_cbd_files_tar_member_with_hubs_context(mocker, tmp_path):
-    archive_path = _build_tar_archive(tmp_path, {"1.cbd.jsonld": _hub_doc("1")})
+@pytest.mark.parametrize("archived", [True, False], ids=["tar", "file"])
+def test_load_hubs_context(mocker, tmp_path, archived):
+    name = "1.cbd.jsonld"
+    archive_path = _build_tar_archive(tmp_path, {name: _hub_doc("1")})
 
     mocker.patch("ils_middleware.tasks.bluecore.create_engine")
     mocker.patch("ils_middleware.tasks.bluecore.sessionmaker")
     save_graph_mock = mocker.patch("ils_middleware.tasks.bluecore.save_graph")
 
-    errors = load_cbd_files(
-        ["1.cbd.jsonld"],
-        "postgresql://bluecore_admin:bluecore_admin@localhost/bluecore",
-        "user-uid",
-        str(archive_path),
-    )
+    db = "postgresql://bluecore_admin:bluecore_admin@localhost/bluecore"
+    if archived:
+        errors = load_cbd_files([name], db, "user-uid", str(archive_path))
+    else:
+        errors = bluecore.load_files([str(tmp_path / name)], db, "user-uid")
 
     assert errors == []
     assert save_graph_mock.call_count == 1
+    assert save_graph_mock.call_args.kwargs["update_other_resources"] is False
     _assert_hub_prefixes_resolved(save_graph_mock.call_args.args[1], "1")
 
 

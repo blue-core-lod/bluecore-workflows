@@ -281,6 +281,15 @@ def _parse_jsonld(rdf_json: dict | list) -> rdflib.Graph:
     return load_jsonld(_prepare_jsonld(rdf_json))
 
 
+def _parse_rdf(data: bytes, graph_format: str) -> rdflib.Graph:
+    if graph_format == "json-ld":
+        return _parse_jsonld(json.loads(data))
+
+    graph = init_graph()
+    graph.parse(data=data, format=graph_format)
+    return graph
+
+
 def _tar_graphs(
     cbd_files: list, archived_file_path: str
 ) -> Iterator[tuple[str, rdflib.Graph | None]]:
@@ -298,13 +307,7 @@ def _tar_graphs(
                 continue
             raw_rdf = cbd_file_buf.read()
             try:
-                match graph_format:
-                    case "json-ld":
-                        graph = _parse_jsonld(json.loads(raw_rdf))
-
-                    case _:
-                        graph = init_graph()
-                        graph.parse(data=raw_rdf, format=graph_format)
+                graph = _parse_rdf(raw_rdf, graph_format)
             except Exception as e:  # noqa: BLE001 -- one bad file shouldn't abort the batch
                 logger.error(f"Failed to parse {name}: {e}")
                 graph = None
@@ -340,15 +343,11 @@ def _json_lines_graphs(
             yield name, graph
 
 
-def load_cbd_files(
-    cbd_files: list, bluecore_db: str, user_uid: str, archived_file_path: str
-):
-    """
-    Load CBD files from a tar archive, or line ranges from a gzipped JSON
-    Lines file (see batch_archived_files)
-    """
-    logger = logging.getLogger(__name__)
-
+def _save_graphs(
+    graphs: Iterator[tuple[str, rdflib.Graph | None]],
+    bluecore_db: str,
+    user_uid: str,
+) -> list[str]:
     try:
         CURRENT_USER_ID.set(user_uid)
         logger.info("Using CURRENT_USER_ID: %s", user_uid)
@@ -360,28 +359,16 @@ def load_cbd_files(
     engine = get_engine(bluecore_db)
     session_maker = sessionmaker(bind=engine)
 
-    errors = []
-
-    if is_gzip_json_lines(archived_file_path):
-        logger.info(f"Starting load of lines {', '.join(cbd_files)}")
-        graphs = _json_lines_graphs(cbd_files, archived_file_path)
-    else:
-        logger.info(f"Starting load of {len(cbd_files):,} files")
-        graphs = _tar_graphs(cbd_files, archived_file_path)
+    errors: list[str] = []
 
     i = 0
     for i, (name, graph) in enumerate(graphs, start=1):
         if graph is None:
             errors.append(name)
             continue
-        # If deadlock occurs, try saving the graph again by sleep up to 2 seconds
-        # to see if deadlock continues
+        # Retry transient database errors, including deadlocks.
         for attempt in range(3):
             try:
-                # Bulk load: Works/Instances are authoritative, but the many
-                # shared Other Resources these records reference are only
-                # linked, not re-described, on every record (their
-                # descriptions are maintained by a separate process).
                 save_graph(
                     session_maker,
                     graph,
@@ -400,9 +387,26 @@ def load_cbd_files(
                 break
 
         if not i % 100:
-            logger.info(f"{i:,} graphs saved")
-    logger.info(f"Finished load of {i:,} graphs with {len(errors):,} errors")
+            logger.info(f"{i:,} records processed")
+    logger.info(f"Finished processing {i:,} records with {len(errors):,} errors")
     return errors
+
+
+def load_cbd_files(
+    cbd_files: list, bluecore_db: str, user_uid: str, archived_file_path: str
+) -> list[str]:
+    """
+    Load CBD files from a tar archive, or line ranges from a gzipped JSON
+    Lines file (see batch_archived_files)
+    """
+    if is_gzip_json_lines(archived_file_path):
+        logger.info(f"Starting load of lines {', '.join(cbd_files)}")
+        graphs = _json_lines_graphs(cbd_files, archived_file_path)
+    else:
+        logger.info(f"Starting load of {len(cbd_files):,} files")
+        graphs = _tar_graphs(cbd_files, archived_file_path)
+
+    return _save_graphs(graphs, bluecore_db, user_uid)
 
 
 def batch_files(files: list[str], number_of_batches: int = 5) -> list[list[str]]:
@@ -415,33 +419,8 @@ def batch_files(files: list[str], number_of_batches: int = 5) -> list[list[str]]
     ]
 
 
-def load_files(
-    files: list[str],
-    bluecore_db: str,
-    user_uid: str,
-    update_other_resources: bool = False,
-):
-    """
-    Load RDF files, returning failed paths and continuing after read or parse errors.
-    """
-    logger = logging.getLogger(__name__)
-
-    try:
-        CURRENT_USER_ID.set(user_uid)
-        logger.info("Using CURRENT_USER_ID: %s", user_uid)
-    except Exception as e:  # noqa: BLE001 -- must not abort the load over this
-        logger.error("Failed to set CURRENT_USER_ID: %s", e)
-
-    bc_url = os.environ.get("AIRFLOW_VAR_BLUECORE_URL", "https://bcld.info")
-
-    engine = get_engine(bluecore_db)
-    session_maker = sessionmaker(bind=engine)
-
-    errors: list[str] = []
-
-    logger.info(f"Starting load of {len(files):,} files")
-
-    for i, name in enumerate(files):
+def _file_graphs(files: list[str]) -> Iterator[tuple[str, rdflib.Graph | None]]:
+    for name in files:
         if pathlib.Path(name).name.startswith("._"):
             continue
         graph_format = rdflib.util.guess_format(name)
@@ -450,43 +429,23 @@ def load_files(
             # an empty error list as the signal that it is safe to delete the
             # downloads and advance feed cursors.
             logger.error(f"Unknown RDF format for {name}")
-            errors.append(name)
+            yield name, None
             continue
 
         try:
-            graph = rdflib.Graph()
-            graph.parse(data=pathlib.Path(name).read_bytes(), format=graph_format)
+            graph = _parse_rdf(pathlib.Path(name).read_bytes(), graph_format)
         except Exception as e:  # noqa: BLE001 -- one bad file shouldn't abort the batch
             logger.error(f"Error {e} for {name}")
-            errors.append(name)
-            continue
+            graph = None
 
-        # If deadlock occurs, try saving the graph again by sleep up to 2 seconds
-        # to see if deadlock continues
-        for attempt in range(3):
-            try:
-                # Bulk load: Works/Instances are authoritative, but the many
-                # shared Other Resources these records reference are only
-                # linked, not re-described, on every record (their
-                # descriptions are maintained by a separate process).
-                save_graph(
-                    session_maker,
-                    graph,
-                    namespace=bc_url,
-                    update_other_resources=update_other_resources,
-                )
-                break
-            except OperationalError as e:
-                if attempt == 2:
-                    raise
-                logger.error(f"Operational Error {e} for {name}")
-                time.sleep(2**attempt)
-            except Exception as e:  # noqa: BLE001 -- one bad file shouldn't abort the batch
-                logger.error(f"Error {e} for {name}")
-                errors.append(name)
-                break
+        yield name, graph
 
-        if i > 0 and not i % 100:
-            logger.info(f"{i:,} graphs saved")
-    logger.info(f"Finished load of {len(files):,} with {len(errors):,} errors")
-    return errors
+
+def load_files(
+    files: list[str],
+    bluecore_db: str,
+    user_uid: str,
+) -> list[str]:
+    """Load RDF files, returning failed paths and continuing after read or parse errors."""
+    logger.info(f"Starting load of {len(files):,} files")
+    return _save_graphs(_file_graphs(files), bluecore_db, user_uid)

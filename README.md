@@ -119,9 +119,23 @@ Instances or Hubs listed in a CSV. Trigger it from the Airflow UI with:
 ## 📡 Activity streams
 
 The BFDB consumer is intended to run daily at midnight Eastern time.
-The BFDB consumer requires seeded `bfdb_works`, `bfdb_instances`, and
-`bfdb_hubs` cursors in `activity_streams_cursor`. It loads downloads as JSON-LD,
-including the feed-specific `.work`, `.instance`, and `.hub` files. BFDB commits
+The BFDB consumer requires seeded `bfdb_works` and `bfdb_instances` cursors in
+`activity_streams_cursor`. Hubs are disabled by default, so Works and Instances
+can run while the Hubs cursor stays at its saved position. To enable Hubs after
+the initial LC load, ensure `bfdb_hubs` is seeded, set
+`AIRFLOW_VAR_BFDB_HUBS_ENABLED=true` in the stack's `.env`, and recreate the
+Airflow services so the DAG processor sees the new value. Set the flag to `false`
+or remove it and recreate the services to pause Hubs again.
+
+When enabled, the Hubs feed starts after all Works and Instances load batches
+finish without errors. If there are no new Works or Instances, Hubs can still
+run. All enabled feeds commit their cursors together after loading succeeds.
+
+BFDB loads downloads as JSON-LD,
+including the feed-specific `.work`, `.instance`, and `.hub` files. BFDB fetches
+feed pages and resources over HTTPS from `id.loc.gov`. Each page must belong to
+the requested LC collection, and each downloaded graph must contain the
+requested resource with its expected BIBFRAME class. BFDB commits
 the feed cursor proposals in one transaction after all mapped load batches
 succeed without file errors. Each cursor can only move forward. Load or cursor
 failures leave the downloads available for investigation and replay. After the

@@ -17,6 +17,7 @@ from ils_middleware.tasks.bfdb_activity_streams import (
     current_run_date,
     process_activity_stream_feed,
     prune_expired_downloads,
+    require_successful_load,
 )
 from ils_middleware.tasks.bluecore import (
     batch_files,
@@ -42,6 +43,18 @@ schedule = os.environ.get("AIRFLOW_VAR_BFDB_SCHEDULE") or None
     default_args={"owner": "airflow"},
 )
 def process_activity_streams():
+    hubs_enabled = os.environ.get(
+        "AIRFLOW_VAR_BFDB_HUBS_ENABLED", "false"
+    ).strip().lower() in {
+        "true",
+        "1",
+        "yes",
+        "on",
+    }
+    work_and_instance_feeds = [
+        feed for feed in ACTIVITY_STREAM_FEEDS if feed["feed_name"] != "hubs"
+    ]
+
     @task
     def create_run_id() -> str:
         return create_activity_stream_run()
@@ -72,22 +85,42 @@ def process_activity_streams():
         )
 
     @task
-    def collect_downloads(feed_downloads: list[FeedDownload]) -> list[str]:
-        return combine_downloads([feed["files"] for feed in feed_downloads])
+    def collect_downloads(
+        feed_downloads: list[FeedDownload], output_suffix: str = ".json"
+    ) -> list[str]:
+        return combine_downloads(
+            [feed["files"] for feed in feed_downloads], output_suffix=output_suffix
+        )
+
+    @task(trigger_rule="none_failed")
+    def check_work_and_instance_loads(errors: list[list[str]]) -> None:
+        require_successful_load(errors)
 
     @task(trigger_rule="none_failed")
     def commit_cursors(
         feed_downloads: list[FeedDownload],
         errors: list[list[str]],
+        hub_downloads: list[FeedDownload] | None = None,
+        hub_errors: list[list[str]] | None = None,
     ) -> None:
-        commit_feed_cursors(get_bluecore_db(), feed_downloads, errors)
+        commit_feed_cursors(
+            get_bluecore_db(),
+            [*feed_downloads, *(hub_downloads or [])],
+            [*errors, *(hub_errors or [])],
+        )
 
     @task(trigger_rule="none_failed")
-    def delete_file_path(files: list[str], errors: list[list[str]]):
+    def delete_file_path(
+        files: list[str],
+        errors: list[list[str]],
+        hub_files: list[str] | None = None,
+        hub_errors: list[list[str]] | None = None,
+    ) -> None:
+        files = [*files, *(hub_files or [])]
         if not files:
             return
 
-        if any(name for batch in errors for name in batch):
+        if any(errors) or any(hub_errors or []):
             msg = f"Errors exist; keeping {files}"
             logger.error(msg)
             return
@@ -119,7 +152,7 @@ def process_activity_streams():
     feed_downloads = process_feed.partial(
         activity_stream_run_id=activity_stream_run_id,
         current_date=current_date,
-    ).expand(feed_config=ACTIVITY_STREAM_FEEDS)
+    ).expand(feed_config=work_and_instance_feeds)
     cleanup_expired_downloads(activity_stream_run_id) >> feed_downloads
 
     files = collect_downloads(feed_downloads)
@@ -127,8 +160,36 @@ def process_activity_streams():
     errors = bfdb_file_loader.partial(user_uid=BFDB_AGENT_USER_UID).expand(
         files=bfdb_batches
     )
-    delete_task = delete_file_path(files=files, errors=errors)
-    committed = commit_cursors(feed_downloads=feed_downloads, errors=errors)
+    hub_downloads = hub_files = hub_errors = None
+    if hubs_enabled:
+        hub_downloads = (
+            process_feed.override(task_id="process_hubs")
+            .partial(
+                activity_stream_run_id=activity_stream_run_id, current_date=current_date
+            )
+            .expand(
+                feed_config=[
+                    feed
+                    for feed in ACTIVITY_STREAM_FEEDS
+                    if feed["feed_name"] == "hubs"
+                ]
+            )
+        )
+        check_work_and_instance_loads(errors) >> hub_downloads
+        hub_files = collect_downloads.override(task_id="collect_hub_downloads")(
+            hub_downloads, output_suffix=".hub.json"
+        )
+        hub_batches = bfdb_batch_files.override(task_id="bfdb_batch_hub_files")(
+            hub_files
+        )
+        hub_errors = (
+            bfdb_file_loader.override(task_id="bfdb_hub_loader")
+            .partial(user_uid=BFDB_AGENT_USER_UID)
+            .expand(files=hub_batches)
+        )
+
+    committed = commit_cursors(feed_downloads, errors, hub_downloads, hub_errors)
+    delete_task = delete_file_path(files, errors, hub_files, hub_errors)
     committed >> delete_task
 
 

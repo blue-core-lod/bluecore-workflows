@@ -18,6 +18,65 @@ def test_database_connection_is_resolved_only_at_task_runtime(get_db):
     assert "bluecore_db_info" not in built_dag.task_ids
 
 
+@pytest.mark.parametrize(
+    ("setting", "hubs_expected"),
+    [
+        (None, False),
+        ("false", False),
+        ("true", True),
+    ],
+)
+def test_hubs_environment_flag_controls_mapped_feeds(
+    monkeypatch, setting, hubs_expected
+):
+    if setting is None:
+        monkeypatch.delenv("AIRFLOW_VAR_BFDB_HUBS_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("AIRFLOW_VAR_BFDB_HUBS_ENABLED", setting)
+
+    built_dag = process_activity_streams()
+    task = built_dag.get_task("process_feed")
+    feed_configs = task.op_kwargs_expand_input.value["feed_config"]
+    assert [feed["feed_name"] for feed in feed_configs] == ["works", "instances"]
+    assert ("process_hubs" in built_dag.task_ids) == hubs_expected
+    if hubs_expected:
+        hub_task = built_dag.get_task("process_hubs")
+        hub_feeds = hub_task.op_kwargs_expand_input.value["feed_config"]
+        assert [feed["feed_name"] for feed in hub_feeds] == ["hubs"]
+
+
+def test_hubs_wait_for_successful_work_and_instance_loads(monkeypatch):
+    monkeypatch.setenv("AIRFLOW_VAR_BFDB_HUBS_ENABLED", "true")
+    built_dag = process_activity_streams()
+    check = built_dag.get_task("check_work_and_instance_loads")
+    hubs = built_dag.get_task("process_hubs")
+    commit = built_dag.get_task("commit_cursors")
+
+    assert check.upstream_task_ids == {"bfdb_file_loader"}
+    assert check.trigger_rule == "none_failed"
+    assert check.task_id in hubs.upstream_task_ids
+    assert {"bfdb_file_loader", "bfdb_hub_loader"} <= commit.upstream_task_ids
+    assert check.python_callable([]) is None
+    assert check.python_callable([[], []]) is None
+    with pytest.raises(ValueError, match="failed-work.json"):
+        check.python_callable([[], ["failed-work.json"]])
+
+
+def test_hub_collection_keeps_work_output_with_the_same_id(monkeypatch, tmp_path):
+    monkeypatch.setenv("AIRFLOW_VAR_BFDB_HUBS_ENABLED", "true")
+    built_dag = process_activity_streams()
+    work = tmp_path / "1234.json"
+    work.write_text("work")
+    source = tmp_path / "1234.hub"
+    source.write_text("hub")
+    task = built_dag.get_task("collect_hub_downloads")
+    arguments = {**task.op_kwargs, "feed_downloads": [{"files": [str(source)]}]}
+
+    assert task.python_callable(**arguments) == [str(tmp_path / "1234.hub.json")]
+    assert work.read_text() == "work"
+    assert (tmp_path / "1234.hub.json").read_text() == "hub"
+
+
 def test_cursor_commit_follows_load_and_precedes_cleanup():
     commit = dag.get_task("commit_cursors")
     cleanup = dag.get_task("delete_file_path")
@@ -66,6 +125,17 @@ def test_cursor_commit_resolves_database_connection(mocker, get_db):
 
     get_db.assert_called_once_with()
     commit.assert_called_once_with("db", downloads, errors)
+
+
+def test_cursor_commit_passes_results_from_both_load_phases(mocker, get_db):
+    commit = mocker.patch("ils_middleware.dags.bfdb.commit_feed_cursors")
+    works = [{"cursor_name": "bfdb_works", "cursor": "2026-12-02", "files": []}]
+    hubs = [{"cursor_name": "bfdb_hubs", "cursor": "2026-12-02", "files": []}]
+    hub_errors = [["failed.hub.json"]]
+
+    dag.get_task("commit_cursors").python_callable(works, [[]], hubs, hub_errors)
+
+    commit.assert_called_once_with("db", works + hubs, [[], *hub_errors])
 
 
 @pytest.mark.parametrize("errors", [[], [[]], [[], []]])
