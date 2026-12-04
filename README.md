@@ -116,6 +116,75 @@ Instances or Hubs listed in a CSV. Trigger it from the Airflow UI with:
   update, which records a version per resource against the user who triggered
   the run.
 
+## 📡 Activity streams
+
+The BFDB consumer is intended to run daily at midnight Eastern time.
+The BFDB consumer requires seeded `bfdb_works` and `bfdb_instances` cursors in
+`activity_streams_cursor`. Hubs are disabled by default, so Works and Instances
+can run while the Hubs cursor stays at its saved position. To enable Hubs after
+the initial LC load, ensure `bfdb_hubs` is seeded, set
+`AIRFLOW_VAR_BFDB_HUBS_ENABLED=true` in the stack's `.env`, and recreate the
+Airflow services so the DAG processor sees the new value. Set the flag to `false`
+or remove it and recreate the services to pause Hubs again.
+
+When enabled, the Hubs feed starts after all Works and Instances load batches
+finish without errors. If there are no new Works or Instances, Hubs can still
+run. All enabled feeds commit their cursors together after loading succeeds.
+
+BFDB loads downloads as JSON-LD,
+including the feed-specific `.work`, `.instance`, and `.hub` files. BFDB fetches
+feed pages and resources over HTTPS from `id.loc.gov`. Each page must belong to
+the requested LC collection, and each downloaded graph must contain the
+requested resource with its expected BIBFRAME class. BFDB commits
+the feed cursor proposals in one transaction after all mapped load batches
+succeed without file errors. Each cursor can only move forward. Load or cursor
+failures leave the downloads available for investigation and replay. After the
+cursors commit, cleanup deletes the downloads and empty run directory. Retrying
+cleanup skips files that were already deleted. Only one BFDB run is active at
+a time.
+
+After a failed DAG run, normally let the next scheduled run resume from the
+saved cursors. Each run stages downloads in a fresh directory at
+`/opt/airflow/uploads/bfdb/<RUN_ID>`. At startup, BFDB removes its run directories
+last modified more than seven days ago, excluding the current run.
+
+Retrying BFDB download collection with the same upstream paths reuses completed
+JSON output when the source files have already been renamed or removed, and
+finishes any interrupted source cleanup. Missing inputs without completed output
+still fail collection.
+
+The BCDB producer saves a single version cursor in `feed-state.json`.
+Standalone Compose stores the cursor and feeds in `./uploads/bcdb` through
+the shared `/opt/airflow/uploads` mount. At the start of a run the producer
+briefly takes a PostgreSQL `SHARE` lock on `versions` and
+reads the highest committed ID. It releases the lock before publishing in
+ID order through that cutoff. This relies on the ascending `CACHE 1` sequence
+assigning version IDs during inserts.
+
+If the table is busy, BCDB retries after 1, 2, and 4 seconds. If the lock is
+still unavailable, it logs the deferral and resumes from the saved cursor on a
+later run.
+
+### 📥 Consuming the BCDB feeds
+
+Each resource type (`works`, `instances`, and `hubs`) has a public collection
+at `/<resource-type>/activitystreams/feed`. Each collection lists its `first`
+and `last` page URLs and its `totalItems`. BCDB appends events in version ID
+order. For newly published events, `published` is the UTC timestamp assigned
+when BCDB starts publishing the batch. Retries reuse that timestamp.
+`object.updated` gives the version's `created_at` when known and is omitted
+otherwise. The first version appears as an `Add`, including when its change
+time is unknown. Previously published events retain their existing fields.
+
+1. Keep a separate checkpoint for each feed with the page URL, the number of
+   items handled on that page, and the total handled across pages. At the start
+   of a run, read the collection and use its `totalItems` as the upper bound
+   for that run. Start at `first` on the initial run.
+2. Fetch the checkpointed page again and resume at
+   `orderedItems[items_processed:]`. The last page can grow and gain a `next`
+   link between runs. Follow `next` until you reach the captured bound.
+
+
 ## 📚 MARC loads
 The `marc_loader` DAG loads a file of MARC records into Blue Core as BIBFRAME,
 started from the Graph Toolbox's MARC to BIBFRAME page. How it works, its
