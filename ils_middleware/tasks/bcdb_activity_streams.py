@@ -4,7 +4,7 @@ import logging
 import pathlib
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from bluecore_models.models import ResourceBase, Version
@@ -25,12 +25,14 @@ from ils_middleware.tasks.bfdb.schema.schema_feed import (
 from ils_middleware.tasks.bluecore import get_engine
 
 PAGE_SIZE = 100
-ACTIVITY_STREAMS_CONTEXT: list[Any] = [
+COLLECTION_CONTEXT = [
     "https://www.w3.org/ns/activitystreams",
     "https://emm-spec.org/1.0/context.json",
-    {"bf": "http://id.loc.gov/ontologies/bibframe/"},
 ]
-COLLECTION_CONTEXT = ACTIVITY_STREAMS_CONTEXT[:2]
+ACTIVITY_STREAMS_CONTEXT: list[Any] = [
+    {"bf": "http://id.loc.gov/ontologies/bibframe/"},
+    *COLLECTION_CONTEXT,
+]
 RESOURCE_TYPES = {
     "hubs": "bf:Hub",
     "works": "bf:Work",
@@ -45,7 +47,6 @@ logger = logging.getLogger(__name__)
 class VersionEntry:
     id: int
     uri: str
-    actor: str | None
     created_at: datetime | None
     is_first: bool
 
@@ -55,11 +56,22 @@ class FeedPosition(BaseModel):
     count: int = Field(default=0, ge=0, le=PAGE_SIZE)
 
 
+class BCDBPage(ActivityStreamsFeed):
+    totalItems: int
+
+
+class PendingPublication(BaseModel):
+    through_version_id: int
+    published_at: datetime
+
+
 class FeedState(BaseModel):
     version_id: int = Field(default=0, ge=0)
     feeds: dict[str, FeedPosition] = Field(
         default_factory=lambda: {name: FeedPosition() for name in RESOURCE_TYPES}
     )
+    last_published_at: datetime | None = None
+    pending_publication: PendingPublication | None = None
 
 
 @retry(
@@ -84,7 +96,7 @@ def get_version_cutoff(bluecore_db: str) -> int | None:
 
 
 def new_versions(
-    bluecore_db: str, after_id: int, cutoff: int, batch_size: int
+    bluecore_db: str, after_id: int, cutoff: int, batch_size: int | None
 ) -> dict[str, list[VersionEntry]]:
     """Read the next bounded batch of feed versions through the cutoff."""
     earlier_version = aliased(Version)
@@ -99,7 +111,6 @@ def new_versions(
             ResourceBase.type,
             Version.id,
             ResourceBase.uri,
-            Version.keycloak_user_id,
             Version.created_at,
             is_first.label("is_first"),
         )
@@ -114,11 +125,11 @@ def new_versions(
     )
     entries: dict[str, list[VersionEntry]] = {}
     with Session(get_engine(bluecore_db)) as session:
-        for resource_type, version_id, uri, actor, created_at, first in session.execute(
+        for resource_type, version_id, uri, created_at, first in session.execute(
             statement
         ):
             entries.setdefault(resource_type, []).append(
-                VersionEntry(version_id, uri, actor, created_at, first)
+                VersionEntry(version_id, uri, created_at, first)
             )
     return entries
 
@@ -141,20 +152,24 @@ def page_url(base_url: str, feed_name: str, page_number: int) -> str:
     return f"{base_url.rstrip('/')}/{feed_name}/activitystreams/page/{page_number}"
 
 
+def collection_url(base_url: str, feed_name: str) -> str:
+    return f"{base_url.rstrip('/')}/{feed_name}/activitystreams/feed"
+
+
 def build_page(
     items: list[FeedItem],
     feed_name: str,
     page_number: int,
     final_page_number: int,
     base_url: str,
-) -> ActivityStreamsFeed:
-    feed_root = f"{base_url.rstrip('/')}/{feed_name}/activitystreams"
-    return ActivityStreamsFeed.model_validate(
+) -> BCDBPage:
+    return BCDBPage.model_validate(
         {
             "@context": ACTIVITY_STREAMS_CONTEXT,
             "id": page_url(base_url, feed_name, page_number),
             "type": "OrderedCollectionPage",
-            "partOf": feed_root,
+            "partOf": collection_url(base_url, feed_name),
+            "totalItems": len(items),
             "prev": (
                 page_url(base_url, feed_name, page_number - 1)
                 if page_number > 1
@@ -174,14 +189,13 @@ def build_collection(
     feed_name: str, position: FeedPosition, base_url: str
 ) -> ActivityStreamsCollection:
     """Build the stable entry point for one resource feed."""
-    feed_root = f"{base_url.rstrip('/')}/{feed_name}/activitystreams"
     reference_type = "OrderedCollectionPage"
     return ActivityStreamsCollection.model_validate(
         {
             "@context": COLLECTION_CONTEXT,
             "summary": "Bluecore Activity Streams Entry Point",
             "type": "OrderedCollection",
-            "id": f"{feed_root}/feed",
+            "id": collection_url(base_url, feed_name),
             "first": CollectionPageReference(
                 id=page_url(base_url, feed_name, 1), type=reference_type
             ),
@@ -195,25 +209,24 @@ def build_collection(
     )
 
 
-def feed_item(entry: VersionEntry, feed_name: str) -> FeedItem:
-    if entry.created_at is None:
-        raise ValueError(f"Version {entry.id} has no created_at")
-    published = entry.created_at.isoformat()
+def feed_item(entry: VersionEntry, feed_name: str, published: str) -> FeedItem:
+    created_at = entry.created_at
+    if created_at is not None and created_at.utcoffset() is None:
+        created_at = created_at.replace(tzinfo=UTC)
     return FeedItem(
         id=f"{EVENT_ID_PREFIX}{entry.id}",
         type="Add" if entry.is_first else "Update",
-        actor=entry.actor,
         published=published,
         object=FeedObject(
             id=entry.uri,
             type=[RESOURCE_TYPES[feed_name]],
-            updated=published,
+            updated=created_at.isoformat() if created_at is not None else None,
         ),
     )
 
 
-def load_page(path: pathlib.Path) -> ActivityStreamsFeed:
-    return ActivityStreamsFeed.model_validate_json(path.read_text(encoding="utf-8"))
+def load_page(path: pathlib.Path) -> BCDBPage:
+    return BCDBPage.model_validate_json(path.read_text(encoding="utf-8"))
 
 
 def page_path(feed_directory: pathlib.Path, page_number: int) -> pathlib.Path:
@@ -243,17 +256,17 @@ def committed_items(
 
 
 def paginate(
-    current_items: list[FeedItem], entries: list[VersionEntry], feed_name: str
+    current_items: list[FeedItem],
+    entries: list[VersionEntry],
+    feed_name: str,
+    published: str,
 ) -> list[list[FeedItem]]:
     # Append versions in ID order starting at the last published page.
     groups: list[list[FeedItem]] = [current_items]
     for entry in entries:
-        if entry.created_at is None:
-            logger.warning("Skipping version %s: created_at is NULL", entry.id)
-            continue
         if len(groups[-1]) == PAGE_SIZE:
             groups.append([])
-        groups[-1].append(feed_item(entry, feed_name))
+        groups[-1].append(feed_item(entry, feed_name, published))
     return groups
 
 
@@ -264,13 +277,15 @@ def stage_feed(
     destination: pathlib.Path,
     staging: pathlib.Path,
     base_url: str,
+    *,
+    published_at: datetime,
 ) -> tuple[list[pathlib.Path], FeedPosition]:
     """Stage the current partial page and any new pages."""
     feed_directory = destination / feed_name
     current_page_number = position.page
     current_path = page_path(feed_directory, current_page_number)
     current_items = committed_items(current_path, position)
-    groups = paginate(current_items, entries, feed_name)
+    groups = paginate(current_items, entries, feed_name, published_at.isoformat())
 
     final_page_number = current_page_number + len(groups) - 1
     staged_paths: list[pathlib.Path] = []
@@ -340,13 +355,30 @@ def stage_and_publish_batch(
         prefix=".activity-streams-", dir=destination
     ) as tmp:
         staging = pathlib.Path(tmp)
+        state_path = destination / STATE_FILE_NAME
+        staged_state = staging / STATE_FILE_NAME
+        publication = state.pending_publication
+        if entries and publication is None:
+            now = datetime.now(UTC)
+            publication = PendingPublication(
+                through_version_id=new_cursor,
+                published_at=max(now, state.last_published_at or now),
+            )
+
         positions = dict(state.feeds)
         staged_paths: list[pathlib.Path] = []
-        for name, versions in entries.items():
-            feed_paths, positions[name] = stage_feed(
-                versions, name, state.feeds[name], destination, staging, base_url
-            )
-            staged_paths.extend(feed_paths)
+        if publication is not None:
+            for name, versions in entries.items():
+                feed_paths, positions[name] = stage_feed(
+                    versions,
+                    name,
+                    state.feeds[name],
+                    destination,
+                    staging,
+                    base_url,
+                    published_at=publication.published_at,
+                )
+                staged_paths.extend(feed_paths)
 
         staged_paths.extend(
             stage_collections(
@@ -357,14 +389,30 @@ def stage_and_publish_batch(
             )
         )
 
-        new_state = FeedState(version_id=new_cursor, feeds=positions)
-        staged_state = staging / STATE_FILE_NAME
+        new_state = FeedState(
+            version_id=new_cursor,
+            feeds=positions,
+            last_published_at=(
+                publication.published_at if publication else state.last_published_at
+            ),
+        )
         staged_state.write_text(
-            new_state.model_dump_json(indent=2) + "\n",
+            new_state.model_dump_json(indent=2, exclude_none=True) + "\n",
             encoding="utf-8",
         )
+        if publication is not None and state.pending_publication is None:
+            # Save the batch timestamp before any event can become visible.
+            reserved_state = state.model_copy(
+                update={"pending_publication": publication}
+            )
+            reservation_path = staging / "publication-reservation.json"
+            reservation_path.write_text(
+                reserved_state.model_dump_json(indent=2, exclude_none=True) + "\n",
+                encoding="utf-8",
+            )
+            reservation_path.replace(state_path)
         publish_staged_paths(staged_paths, staging, destination)
-        staged_state.replace(destination / STATE_FILE_NAME)
+        staged_state.replace(state_path)
 
     return new_state
 
@@ -390,13 +438,17 @@ def generate_feeds(
         return state.version_id
 
     destination.mkdir(parents=True, exist_ok=True)
-    while state.version_id < cutoff:
-        entries = new_versions(bluecore_db, state.version_id, cutoff, batch_size)
-        # If the remaining range only has holes or non-feed versions, the query
-        # returns no rows and it is safe to finish at the cutoff.
-        new_cursor = max(
-            (versions[-1].id for versions in entries.values()), default=cutoff
-        )
+    while state.pending_publication or state.version_id < cutoff:
+        if state.pending_publication:
+            # Replay the reserved ID range even if the configured batch size changed.
+            new_cursor = state.pending_publication.through_version_id
+            entries = new_versions(bluecore_db, state.version_id, new_cursor, None)
+        else:
+            entries = new_versions(bluecore_db, state.version_id, cutoff, batch_size)
+            # A range with only holes or non-feed versions can finish at the cutoff.
+            new_cursor = max(
+                (versions[-1].id for versions in entries.values()), default=cutoff
+            )
         state = stage_and_publish_batch(
             state, entries, new_cursor, destination, base_url
         )

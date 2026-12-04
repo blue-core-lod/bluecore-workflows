@@ -19,7 +19,7 @@ dependencies = [
   "folioclient",
   "jsonpath-ng>=1.10.1",
   "lxml",
-  "marc-bibframe>=0.5.0",
+  "marc-bibframe>=0.5.1",
   "numpy",
   "pendulum",
   "psycopg[binary]>=3.3.6",

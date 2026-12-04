@@ -116,7 +116,7 @@ Instances or Hubs listed in a CSV. Trigger it from the Airflow UI with:
   update, which records a version per resource against the user who triggered
   the run.
 
-## Activity streams
+## 📡 Activity streams
 
 The BFDB consumer is intended to run daily at midnight Eastern time.
 The BFDB consumer requires seeded `bfdb_works`, `bfdb_instances`, and
@@ -147,8 +147,32 @@ assigning version IDs during inserts.
 
 If the table is busy, BCDB retries after 1, 2, and 4 seconds. If the lock is
 still unavailable, it logs the deferral and resumes from the saved cursor on a
-later run. Versions with a NULL `created_at` are logged and skipped as the
-cursor advances.
+later run.
+
+### 📥 Consuming the BCDB feeds
+
+Each resource type (`works`, `instances`, and `hubs`) has a public collection
+at `/<resource-type>/activitystreams/feed`. Each collection lists its `first`
+and `last` page URLs and its `totalItems`. BCDB appends events in version ID
+order. For newly published events, `published` is the UTC timestamp assigned
+when BCDB starts publishing the batch. Retries reuse that timestamp.
+`object.updated` gives the version's `created_at` when known and is omitted
+otherwise. The first version appears as an `Add`, including when its change
+time is unknown. Previously published events retain their existing fields.
+
+1. Keep a separate checkpoint for each feed with the page URL, the number of
+   items handled on that page, and the total handled across pages. At the start
+   of a run, read the collection and use its `totalItems` as the upper bound
+   for that run. Start at `first` on the initial run.
+2. Fetch the checkpointed page again and resume at
+   `orderedItems[items_processed:]`. The last page can grow and gain a `next`
+   link between runs. Follow `next` until you reach the captured bound.
+
+
+## 📚 MARC loads
+The `marc_loader` DAG loads a file of MARC records into Blue Core as BIBFRAME,
+started from the Graph Toolbox's MARC to BIBFRAME page. How it works, its
+options and its reports are in [docs/marc-loader.md](docs/marc-loader.md).
 
 ## 📊 DAG run reports
 A DAG that reports on its run writes the report to the reports volume, one

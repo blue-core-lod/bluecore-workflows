@@ -278,6 +278,10 @@ def ingest_activity_stream_feed(
         eligible_dates: list[date] = []
 
         for item in feed.orderedItems:
+            if item.published is None:
+                raise ValueError(
+                    f"BFDB item {item.id or item.object.id} has no published date"
+                )
             published_date = date.fromisoformat(item.published[:10])
             if published_date > window_end:
                 continue

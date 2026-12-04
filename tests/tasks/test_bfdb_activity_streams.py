@@ -101,6 +101,23 @@ def test_ingest_activity_stream_feed_downloads_item_objects(mocker, tmp_path):
     assert (run_path / "123456.work").read_bytes() == b'{"id": "123456"}'
 
 
+def test_ingest_activity_stream_feed_requires_published_date(mocker, tmp_path):
+    feed_url = "https://id.loc.gov/resources/works/activitystreams/feed/1"
+    object_url = "https://id.loc.gov/resources/works/123456"
+    payload = _feed_payload(feed_url, [(object_url, "2026-09-11T00:00:00Z")])
+    del payload["orderedItems"][0]["published"]
+    mocker.patch.object(
+        bfdb_activity_streams.httpx,
+        "get",
+        return_value=MockHTTPXResponse(payload=payload),
+    )
+
+    with pytest.raises(ValueError, match="has no published date"):
+        bfdb_activity_streams.ingest_activity_stream_feed(
+            feed_url, "run", "works", "2026-09-10", "2026-09-14", str(tmp_path)
+        )
+
+
 def test_ingest_activity_stream_feed_defaults_to_shared_uploads(mocker):
     feed_url = "https://id.loc.gov/resources/works/activitystreams/feed/1"
     object_url = "https://id.loc.gov/resources/works/123456"

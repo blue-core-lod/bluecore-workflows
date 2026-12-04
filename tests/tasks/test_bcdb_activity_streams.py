@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,12 +10,13 @@ from sqlalchemy.exc import OperationalError
 
 from ils_middleware.tasks import bcdb_activity_streams as feeds
 
+PUBLICATION_TIME = datetime(2026, 12, 4, 15, tzinfo=UTC)
+
 
 def version_entry(index: int, *, is_first: bool = False) -> feeds.VersionEntry:
     return feeds.VersionEntry(
         id=index,
         uri=f"https://bcld.info/works/{index}",
-        actor="cataloger",
         created_at=datetime(2026, 9, 15, tzinfo=UTC) - timedelta(minutes=index),
         is_first=is_first,
     )
@@ -180,19 +182,25 @@ def test_generate_feeds_keeps_one_cutoff_across_batches(
 
 
 def test_generate_feeds_retries_batch_after_manifest_write_fails(
-    tmp_path, version_engine, monkeypatch
+    tmp_path, version_engine, monkeypatch, mocker
 ):
+    clock = mocker.patch.object(feeds, "datetime")
+    clock.now.return_value = PUBLICATION_TIME
     insert = text("INSERT INTO versions VALUES (:id, 1, NULL, '2026-12-02 11:50:00')")
     with version_engine.begin() as connection:
         connection.execute(insert, {"id": 1})
     assert feeds.generate_feeds("db", str(tmp_path)) == 1
 
     with version_engine.begin() as connection:
-        connection.execute(insert, {"id": 2})
+        connection.execute(insert, [{"id": 2}, {"id": 3}])
+    clock.now.return_value += timedelta(hours=1)
     replace_path = Path.replace
 
     def fail_manifest_replace(path, target):
-        if target == tmp_path / feeds.STATE_FILE_NAME:
+        if (
+            target == tmp_path / feeds.STATE_FILE_NAME
+            and json.loads(path.read_text())["version_id"] == 3
+        ):
             raise OSError("manifest replace failed")
         return replace_path(path, target)
 
@@ -202,11 +210,22 @@ def test_generate_feeds_retries_batch_after_manifest_write_fails(
             feeds.generate_feeds("db", str(tmp_path))
     assert feeds.load_state(tmp_path).version_id == 1
 
-    assert feeds.generate_feeds("db", str(tmp_path)) == 2
-    page = feeds.load_page(feeds.page_path(tmp_path / "works", 1))
+    path = feeds.page_path(tmp_path / "works", 1)
+    before_retry = path.read_bytes()
+    clock.now.return_value += timedelta(hours=1)
+    assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 3
+    assert path.read_bytes() == before_retry
+    assert feeds.load_state(tmp_path).pending_publication is None
+    page = feeds.load_page(path)
     assert [item.id for item in page.orderedItems] == [
         "urn:bluecore:version:1",
         "urn:bluecore:version:2",
+        "urn:bluecore:version:3",
+    ]
+    assert [datetime.fromisoformat(item.published) for item in page.orderedItems] == [
+        PUBLICATION_TIME,
+        PUBLICATION_TIME + timedelta(hours=1),
+        PUBLICATION_TIME + timedelta(hours=1),
     ]
 
 
@@ -219,12 +238,24 @@ def test_stage_feed_limits_pages_and_links_them(tmp_path):
         tmp_path / "published",
         staging,
         "https://example.test",
+        published_at=PUBLICATION_TIME,
     )
 
     first = feeds.load_page(paths[0])
     second = feeds.load_page(paths[1])
+    expected_context = [
+        {"bf": "http://id.loc.gov/ontologies/bibframe/"},
+        "https://www.w3.org/ns/activitystreams",
+        "https://emm-spec.org/1.0/context.json",
+    ]
+    assert first.context == second.context == expected_context
     assert len(first.orderedItems) == 100
     assert len(second.orderedItems) == 1
+    assert first.totalItems == 100
+    assert second.totalItems == 1
+    collection = feeds.build_collection("works", position, "https://example.test")
+    assert first.partOf == second.partOf == collection.id
+    assert collection.totalItems == 101
     assert position == feeds.FeedPosition(page=2, count=1)
     assert first.next == "https://example.test/works/activitystreams/page/2"
     assert second.prev == "https://example.test/works/activitystreams/page/1"
@@ -293,6 +324,7 @@ def test_stage_feed_appends_without_changing_full_pages(tmp_path):
         destination,
         initial_staging,
         "https://example.test",
+        published_at=PUBLICATION_TIME,
     )
     for path in initial_paths:
         target = destination / path.relative_to(initial_staging)
@@ -307,6 +339,7 @@ def test_stage_feed_appends_without_changing_full_pages(tmp_path):
         destination,
         tmp_path / "next",
         "https://example.test",
+        published_at=PUBLICATION_TIME,
     )
 
     assert [path.name for path in paths] == ["2.json"]
@@ -315,14 +348,14 @@ def test_stage_feed_appends_without_changing_full_pages(tmp_path):
     assert feeds.page_path(destination / "works", 1).read_text() == first_page_before
 
 
-def test_generate_feeds_skips_undated_and_non_feed_versions(
-    tmp_path, version_engine, caplog
-):
+def test_generate_feeds_includes_undated_versions(tmp_path, version_engine, mocker):
+    clock = mocker.patch.object(feeds, "datetime")
+    clock.now.return_value = PUBLICATION_TIME
     with version_engine.begin() as connection:
         connection.execute(
             text(
                 "INSERT INTO versions VALUES "
-                "(1, 1, NULL, NULL), "
+                "(1, 1, 'cataloger', NULL), "
                 "(2, 1, NULL, '2026-12-02 11:50:00'), "
                 "(3, 1, NULL, NULL), "
                 "(4, 3, NULL, NULL)"
@@ -331,10 +364,23 @@ def test_generate_feeds_skips_undated_and_non_feed_versions(
 
     assert feeds.generate_feeds("db", str(tmp_path), batch_size=1) == 4
     assert feeds.load_state(tmp_path).version_id == 4
-    page = feeds.load_page(feeds.page_path(tmp_path / "works", 1))
-    assert [item.id for item in page.orderedItems] == ["urn:bluecore:version:2"]
-    assert "Skipping version 1" in caplog.text
-    assert "Skipping version 3" in caplog.text
+    path = feeds.page_path(tmp_path / "works", 1)
+    page = feeds.load_page(path)
+    assert [(item.id, item.type) for item in page.orderedItems] == [
+        ("urn:bluecore:version:1", "Add"),
+        ("urn:bluecore:version:2", "Update"),
+        ("urn:bluecore:version:3", "Update"),
+    ]
+    items = json.loads(path.read_text())["orderedItems"]
+    assert all("actor" not in item for item in items)
+    assert [datetime.fromisoformat(item["published"]) for item in items] == [
+        PUBLICATION_TIME,
+        PUBLICATION_TIME,
+        PUBLICATION_TIME,
+    ]
+    for item in (items[0], items[2]):
+        assert "updated" not in item["object"]
+    assert items[1]["object"]["updated"] == "2026-12-02T11:50:00+00:00"
 
 
 def test_generate_feeds_backfills_missing_collections_without_changes(
@@ -362,6 +408,7 @@ def test_stale_manifest_rebuilds_without_duplicate_items(tmp_path):
         destination,
         tmp_path / "initial",
         "https://example.test",
+        published_at=PUBLICATION_TIME,
     )
     target = feeds.page_path(destination / "works", 1)
     target.parent.mkdir(parents=True)
@@ -374,6 +421,7 @@ def test_stale_manifest_rebuilds_without_duplicate_items(tmp_path):
         destination,
         tmp_path / "retry",
         "https://example.test",
+        published_at=PUBLICATION_TIME,
     )
 
     rebuilt = feeds.load_page(paths[0])

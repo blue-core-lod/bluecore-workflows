@@ -21,7 +21,7 @@ class FeedItem(FeedBaseModel):
     type: str | None = None
     actor: str | None = None
     object: FeedObject
-    published: str
+    published: str | None = None
 
 
 class ActivityStreamsFeed(FeedBaseModel):
