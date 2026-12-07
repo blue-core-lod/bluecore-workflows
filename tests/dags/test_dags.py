@@ -55,8 +55,12 @@ def test_folio_sync_dag_settings(mock_variable):
     assert dag.max_active_runs == 1
     assert dag.is_paused_upon_creation is True
     assert dag.params["dry_run"] is False
-    assert set(dag.task_ids) == {"find_stale", "trigger"}
-    assert dag.get_task("trigger").upstream_task_ids == {"find_stale"}
+    assert set(dag.task_ids) == {"find_stale", "prepare_triggers", "trigger"}
+    assert dag.get_task("prepare_triggers").upstream_task_ids == {"find_stale"}
+    trigger = dag.get_task("trigger")
+    assert trigger.upstream_task_ids == {"prepare_triggers"}
+    assert type(trigger).__name__ == "MappedOperator"
+    assert trigger.operator_name == "TriggerDagRunOperator"
 
 
 def test_folio_sync_xcom_round_trip(mock_variable):
@@ -74,6 +78,7 @@ def test_folio_sync_xcom_round_trip(mock_variable):
         exported_at=datetime(2026, 12, 1, 12),
         instance_updated_at=datetime(2026, 12, 1, 13),
         work_updated_at=None,
+        exported_version_at=datetime(2026, 12, 1, 11),
     )
 
     assert module._from_xcom(module._to_xcom(state)) == state

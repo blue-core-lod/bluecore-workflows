@@ -2,12 +2,12 @@
 
 import dataclasses
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
 import httpx
-from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
-from bluecore_models.models import Instance, InstanceExport, Work
+from bluecore_models.models import Instance, InstanceExport, Version, Work
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
@@ -29,12 +29,25 @@ class ExportState:
     exported_at: datetime
     instance_updated_at: datetime
     work_updated_at: datetime | None
+    # When the exported Version was saved. An edit made while an export runs
+    # is later than this but earlier than exported_at, which is recorded
+    # after FOLIO accepts the record.
+    exported_version_at: datetime | None = None
 
     @property
     def last_edited_at(self) -> datetime:
         if self.work_updated_at is None:
             return self.instance_updated_at
         return max(self.instance_updated_at, self.work_updated_at)
+
+    @property
+    def is_stale(self) -> bool:
+        instance_exported_at = self.exported_version_at or self.exported_at
+        if self.instance_updated_at > instance_exported_at:
+            return True
+        return self.work_updated_at is not None and (
+            self.work_updated_at > self.exported_at
+        )
 
 
 def fetch_export_states(session: Session) -> list[ExportState]:
@@ -50,9 +63,11 @@ def fetch_export_states(session: Session) -> list[ExportState]:
             InstanceExport.exported_at.label("exported_at"),
             Instance.updated_at.label("instance_updated_at"),
             work.updated_at.label("work_updated_at"),
+            Version.created_at.label("exported_version_at"),
         )
         .join(Instance, InstanceExport.instance_id == Instance.id)
         .outerjoin(work, Instance.work_id == work.id)
+        .outerjoin(Version, InstanceExport.version_id == Version.id)
         .where(InstanceExport.keycloak_group.in_(groups))
     )
     return [
@@ -64,15 +79,16 @@ def fetch_export_states(session: Session) -> list[ExportState]:
             exported_at=row.exported_at,
             instance_updated_at=row.instance_updated_at,
             work_updated_at=row.work_updated_at,
+            exported_version_at=row.exported_version_at,
         )
         for row in session.execute(statement).all()
     ]
 
 
-def select_stale(states: list[ExportState], max_records: int) -> list[ExportState]:
+def select_stale(states: list[ExportState]) -> list[ExportState]:
     """
     The latest export per Instance and institution, if out of date, oldest
-    edits first, at most max_records.
+    edits first.
     """
     latest: dict[tuple[str, str], ExportState] = {}
     for state in states:
@@ -84,9 +100,9 @@ def select_stale(states: list[ExportState], max_records: int) -> list[ExportStat
         if key not in latest or state.exported_at > latest[key].exported_at:
             latest[key] = state
 
-    stale = [s for s in latest.values() if s.last_edited_at > s.exported_at]
+    stale = [s for s in latest.values() if s.is_stale]
     stale.sort(key=lambda s: s.last_edited_at)
-    return stale[:max_records]
+    return stale
 
 
 def build_sync_conf(state: ExportState, user_profile: dict) -> dict:
@@ -104,13 +120,15 @@ def build_sync_conf(state: ExportState, user_profile: dict) -> dict:
     }
 
 
-def trigger_syncs(states: list[ExportState], dry_run: bool, context) -> dict:
+def build_triggers(states: list[ExportState], dry_run: bool, max_records: int) -> dict:
     """
-    Triggers the institution's DAG for each stale export, as the user who last
-    exported it. Skips users missing from Keycloak.
+    Trigger arguments for up to max_records stale exports, sent as the user who
+    last exported each. Skips users missing from Keycloak or without an email.
     """
-    report: dict = {"dry_run": dry_run, "triggered": [], "skipped": []}
-    for n, state in enumerate(states):
+    report: dict = {"dry_run": dry_run, "triggered": [], "skipped": [], "triggers": []}
+    for state in states:
+        if len(report["triggered"]) >= max_records:
+            break
         if dry_run:
             logger.info(f"Dry run: would sync {state.instance_uri} to {state.group}")
             report["triggered"].append(state.instance_uri)
@@ -126,11 +144,20 @@ def trigger_syncs(states: list[ExportState], dry_run: bool, context) -> dict:
             )
             report["skipped"].append(state.instance_uri)
             continue
+        if not user_profile.get("email"):
+            logger.warning(
+                f"Skipping {state.instance_uri}: exporting user "
+                f"{state.keycloak_user_id} has no email in Keycloak"
+            )
+            report["skipped"].append(state.instance_uri)
+            continue
         logger.info(f"Syncing {state.instance_uri} to {state.group}")
-        TriggerDagRunOperator(
-            task_id=f"sync-{state.group}-{n}",
-            trigger_dag_id=state.group,
-            conf=build_sync_conf(state, user_profile),
-        ).execute(context)
+        report["triggers"].append(
+            {
+                "trigger_dag_id": state.group,
+                "trigger_run_id": f"folio_sync__{uuid.uuid4()}",
+                "conf": build_sync_conf(state, user_profile),
+            }
+        )
         report["triggered"].append(state.instance_uri)
     return report

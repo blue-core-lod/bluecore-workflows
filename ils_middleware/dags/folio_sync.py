@@ -4,21 +4,27 @@ import dataclasses
 import logging
 from datetime import datetime
 
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.sdk import Param, Variable, dag, get_current_context, task
 from sqlalchemy.orm import sessionmaker
 
 from ils_middleware.tasks.bluecore import get_bluecore_db, get_engine
 from ils_middleware.tasks.folio_sync import (
     ExportState,
+    build_triggers,
     fetch_export_states,
     select_stale,
-    trigger_syncs,
 )
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_RECORDS = 50
-DATETIME_FIELDS = ("exported_at", "instance_updated_at", "work_updated_at")
+DATETIME_FIELDS = (
+    "exported_at",
+    "instance_updated_at",
+    "work_updated_at",
+    "exported_version_at",
+)
 
 
 def _to_xcom(state: ExportState) -> dict:
@@ -64,24 +70,33 @@ def folio_sync():
 
     @task
     def find_stale() -> list[dict]:
-        max_records = int(
-            Variable.get("folio_sync_max_records", default=DEFAULT_MAX_RECORDS)
-        )
         session_maker = sessionmaker(bind=get_engine(get_bluecore_db()))
         with session_maker() as session:
-            stale = select_stale(fetch_export_states(session), max_records)
-        logger.info(f"{len(stale)} Instance(s) to sync to FOLIO")
+            stale = select_stale(fetch_export_states(session))
+        logger.info(f"{len(stale)} Instance(s) edited since their FOLIO export")
         return [_to_xcom(state) for state in stale]
 
     @task
-    def trigger(stale: list[dict]) -> dict:
+    def prepare_triggers(stale: list[dict]) -> list[dict]:
         context = get_current_context()
-        dry_run = bool(context["params"]["dry_run"])
-        report = trigger_syncs([_from_xcom(s) for s in stale], dry_run, context)
-        logger.info(f"FOLIO sync report: {report}")
-        return report
+        max_records = int(
+            Variable.get("folio_sync_max_records", default=DEFAULT_MAX_RECORDS)
+        )
+        report = build_triggers(
+            [_from_xcom(s) for s in stale],
+            dry_run=bool(context["params"]["dry_run"]),
+            max_records=max_records,
+        )
+        logger.info(
+            f"FOLIO sync report: dry_run={report['dry_run']} "
+            f"triggered={report['triggered']} skipped={report['skipped']}"
+        )
+        return report["triggers"]
 
-    trigger(find_stale())
+    # One mapped task per record: in Airflow 3 an operator triggers only one run
+    TriggerDagRunOperator.partial(task_id="trigger").expand_kwargs(
+        prepare_triggers(find_stale())
+    )
 
 
 folio_sync_dag = folio_sync()
