@@ -44,6 +44,41 @@ def test_record_instance_exports_follows_folio(dag_file, prefix, mock_variable):
     assert record_exports.upstream_task_ids == {f"{prefix}new-or-upsert-folio-records"}
 
 
+def test_folio_sync_dag_settings(mock_variable):
+    dag_path = pathlib.Path(__file__).parents[2] / "ils_middleware/dags/folio_sync.py"
+    module = _import_file("folio_sync.py", dag_path)
+    (dag,) = [var for var in vars(module).values() if isinstance(var, DAG)]
+
+    assert dag.dag_id == "folio_sync"
+    assert dag.schedule == "@hourly"
+    assert dag.catchup is False
+    assert dag.max_active_runs == 1
+    assert dag.is_paused_upon_creation is True
+    assert dag.params["dry_run"] is False
+    assert set(dag.task_ids) == {"find_stale", "trigger"}
+    assert dag.get_task("trigger").upstream_task_ids == {"find_stale"}
+
+
+def test_folio_sync_xcom_round_trip(mock_variable):
+    from datetime import datetime
+
+    from ils_middleware.tasks.folio_sync import ExportState
+
+    dag_path = pathlib.Path(__file__).parents[2] / "ils_middleware/dags/folio_sync.py"
+    module = _import_file("folio_sync.py", dag_path)
+    state = ExportState(
+        instance_uri="https://bcld.info/instances/1",
+        group="stanford",
+        target_identifier=None,
+        keycloak_user_id="u1",
+        exported_at=datetime(2026, 12, 1, 12),
+        instance_updated_at=datetime(2026, 12, 1, 13),
+        work_updated_at=None,
+    )
+
+    assert module._from_xcom(module._to_xcom(state)) == state
+
+
 def _import_file(module_name, module_path):
     import importlib.util
 
