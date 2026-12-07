@@ -1,47 +1,47 @@
 [project]
 name = "bluecore-workflows"
-version = "1.6.5"
+version = "1.7.0"
 description = "Blue Core Workflows using Apache Airflow"
 readme = "README.md"
-authors = [{ name = "Jeremy Nelson", email = "jpnelson@stanford.edu"}]
 requires-python = "==3.12.*"
+authors = [{ name = "Jeremy Nelson", email = "jpnelson@stanford.edu" }]
 
 dependencies = [
-    "pymarc",
-    "apache-airflow==3.3.2", # keep version in sync with image in Dockerfile
-    "apache-airflow-providers-amazon",
-    "sqlalchemy",
-    "typing-extensions>=4.0.0",
-    "rdflib",
-    "lxml",
-    "folio-uuid",
-    "folioclient",
-    "numpy",
-    "pendulum",
-    "boto3",
-    "bluecore-models>=0.42.0",
-    "bibframe-json>=0.1.0",
-    "xmlsec==1.3.14", # this pin can be released once a package issue with 1.3.15 is resolved
-    "apache-airflow-providers-keycloak>=0.10.0",
-    "marc-bibframe>=0.5.1",
-    "psycopg[binary]>=3.3.6",
-    "jsonpath-ng>=1.10.1",
-    "bibframe-json>=0.1.0",
-    "bluecore-airflow-common>=0.1.0",
+  "apache-airflow==3.3.2",  # keep version in sync with image in Dockerfile
+  "apache-airflow-providers-amazon",
+  "apache-airflow-providers-keycloak>=0.10.0",
+  "bibframe-json>=0.1.0",
+  "bibframe-json>=0.1.0",
+  "bluecore-airflow-common>=0.1.0",
+  "bluecore-models>=0.42.0",
+  "boto3",
+  "folio-uuid",
+  "folioclient",
+  "jsonpath-ng>=1.10.1",
+  "lxml",
+  "marc-bibframe>=0.5.1",
+  "numpy",
+  "pendulum",
+  "psycopg[binary]>=3.3.6",
+  "pydantic>=2.14.4",
+  "pymarc",
+  "rdflib",
+  "sqlalchemy",
+  "typing-extensions>=4.0.0",
+  "xmlsec==1.3.14",  # this pin can be released once a package issue with 1.3.15 is resolved
 ]
-
 
 [dependency-groups]
 dev = [
-    "mypy",
-    "pytest",
-    "pytest-cov",
-    "pytest-mock",
-    "pytest-httpx",
-    "types-mock",
-    "requests-mock",
-    "ruff>=0.9.7",
-    "apache-airflow-providers-postgres",
+  "apache-airflow-providers-postgres",
+  "mypy",
+  "pytest",
+  "pytest-cov",
+  "pytest-httpx",
+  "pytest-mock",
+  "requests-mock",
+  "ruff>=0.9.7",
+  "types-mock",
 ]
 
 [build-system]
@@ -59,6 +59,4 @@ explicit_package_bases = true
 addopts = "-k 'not test_task_instance and not test_parse_institutional_msgs and not test_email'"
 
 [tool.ruff.lint]
-ignore = [
-    "DTZ001"
-]
+ignore = ["DTZ001"]
