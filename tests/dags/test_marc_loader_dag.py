@@ -105,7 +105,6 @@ def test_load_accepts_the_toolbox_conf(context, marc_file, load_records, tmp_pat
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"duplicate_policy": "replace"},
         {"duplicate_policy": "export_only", "export_to_lsp": True},
         {"export_to_lsp": True},
     ],

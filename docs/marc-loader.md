@@ -34,7 +34,7 @@ flowchart LR
   uploads -- "MARC file" --> dag
   dag -- "each record as MARC XML" --> mb
   mb -- "BIBFRAME graph" --> dag
-  dag -- "plan, resolve, save" --> models
+  dag -- "resolve, save" --> models
   models -- "find by derivedFrom,<br/>save Works, Instances, versions" --> db
   dag -- "import.csv, duplicates.csv,<br/>summary" --> reports
   reports -- "reports to download" --> api
@@ -51,9 +51,9 @@ flowchart LR
   the Toolbox owns it.
 - **[marc-bibframe]** converts a MARC XML record to a BIBFRAME graph by running
   the Library of Congress's [marc2bibframe2] XSLT.
-- **bluecore-models** saves the graph. A `SavePlan` first *resolves* against
-  the database, read-only, to work out what saving would do, then *applies*,
-  which writes the Work and Instance and records a version of each.
+- **bluecore-models** saves the graph. `resolve_graph` first works out what
+  saving would do, read-only, and then a `BluecoreGraph` saves it, writing the
+  Work and Instance and recording a version of each.
 
 ## A run
 
@@ -79,12 +79,17 @@ The run has two tasks. `bluecore_db_info` looks up the database connection, and
    1. Name it by its 003 and 001 (see below).
    2. Convert it to BIBFRAME with marc-bibframe's copy of LC's marc2bibframe2
       XSLT.
-   3. Resolve its `SavePlan` to find out whether its Work or Instance is
-      already in Blue Core.
+   3. Resolve it with `resolve_graph` to find out whether its Work or
+      Instance is already in Blue Core.
    4. If it is, apply the duplicate policy:
       - `skip_report` leaves it alone and reports it as skipped;
       - `create_new` converts it again under a name for this run only, and
-        loads it as a new copy.
+        loads it as a new copy;
+      - `replace` saves it over the Work and Instance it matched, keeping
+        their URIs. Whatever a cataloger changed in Blue Core since is
+        overwritten, though the resources' versions keep it. The Works and
+        Hubs a record links to arrive without a description of their own, so
+        a replace leaves them as they are in Blue Core.
    5. Save it, unless this is a dry run. Each record commits on its own.
    6. Write its row to `import.csv`, and to `duplicates.csv` if it matched and
       a duplicate report was asked for.
@@ -120,13 +125,13 @@ volume:
 
 - **`import.csv`** has a row for every record in the file: its place in the
   file, 001, 003 and title, a status, the Blue Core Work and Instance, the
-  record's URN, and a note. The status is `created`, `skipped` or `failed`, or
-  `would create` or `would skip` in a dry run.
+  record's URN, and a note. The status is `created`, `replaced`, `skipped` or
+  `failed`, or `would create`, `would replace` or `would skip` in a dry run.
 - **`duplicates.csv`**, when asked for, has the same columns for each record
   found in Blue Core, with the Work and Instance it matched and the policy
   applied.
 - **`report.json`** and **`index.html`** hold the summary: how many records
-  were read, created, skipped and failed, and the first 100 errors.
+  were read, created, replaced, skipped and failed, and the first 100 errors.
 
 Each CSV is written as `name.csv.partial` and renamed into place when the load
 finishes, so the Toolbox never serves half of one.

@@ -13,7 +13,7 @@ dependencies = [
   "bibframe-json>=0.1.0",
   "bibframe-json>=0.1.0",
   "bluecore-airflow-common>=0.1.0",
-  "bluecore-models>=0.39.0",
+  "bluecore-models>=0.42.0",
   "boto3",
   "folio-uuid",
   "folioclient",

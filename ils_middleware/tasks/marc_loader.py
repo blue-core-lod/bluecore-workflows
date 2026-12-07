@@ -3,9 +3,9 @@ Load a file of MARC records into Blue Core, one record at a time.
 
 This is the work behind the marc_loader DAG, which the Graph Toolbox starts
 (https://github.com/blue-core-lod/graph-toolbox/issues/46). Each record is
-converted to BIBFRAME with marc-bibframe and saved with a bluecore-models
-SavePlan. The plan is resolved first, read-only, which is how a dry run knows
-what a save would do and how a record that is already in Blue Core is found.
+converted to BIBFRAME with marc-bibframe and saved with bluecore-models. It is
+resolved first with resolve_graph, read-only, which is how a dry run knows what
+a save would do and how a record that is already in Blue Core is found.
 
 A record's identity in Blue Core is a URN built from its own MARC identity,
 the organization in its 003 and the control number in its 001:
@@ -35,11 +35,11 @@ from xml.sax import SAXException
 import pymarc
 from bluecore_models.bluecore_graph import (
     Action,
-    Ingest,
+    BluecoreGraph,
     Kind,
     Resolution,
     Role,
-    SavePlan,
+    resolve_graph,
 )
 from bluecore_models.namespaces import BF
 from bluecore_models.utils.db import CURRENT_USER_ID
@@ -47,7 +47,7 @@ from bluecore_models.utils.marc import replace_dlc_assigner
 from lxml import etree
 from marc_bibframe import marcxml_to_graph
 from pymarc.exceptions import PymarcException
-from rdflib import RDF, Graph, Namespace
+from rdflib import RDF, Graph
 from sqlalchemy.orm import sessionmaker
 
 from ils_middleware.tasks.bluecore import get_engine
@@ -57,8 +57,8 @@ logger = logging.getLogger(__name__)
 URN_PREFIX = "urn:x-marc-bibframe:"
 
 # What to do with a record whose Work or Instance is already in Blue Core.
-SUPPORTED_POLICIES = frozenset({"skip_report", "create_new"})
-UNSUPPORTED_POLICIES = frozenset({"replace", "export_only"})
+SUPPORTED_POLICIES = frozenset({"skip_report", "create_new", "replace"})
+UNSUPPORTED_POLICIES = frozenset({"export_only"})
 
 # Most errors the run's summary lists. Every one is in import.csv.
 MAX_REPORTED_ERRORS = 100
@@ -264,6 +264,8 @@ def new_report(dry_run: bool) -> dict[str, Any]:
         "processed": 0,
         "created": 0,
         "would_create": 0,
+        "replaced": 0,
+        "would_replace": 0,
         "skipped": 0,
         "failed": 0,
         "unstable": 0,
@@ -280,6 +282,15 @@ def _matched(resolution: Resolution) -> bool:
     """Whether Blue Core already has the record's Work or Instance."""
     return any(
         resolution.actions.get(str(entry.subject)) != Action.INSERT
+        for kind in (Kind.WORK, Kind.INSTANCE)
+        for entry in _own_entries(resolution, kind)
+    )
+
+
+def _replaced(resolution: Resolution) -> bool:
+    """Whether the save writes over the record's Work or Instance in Blue Core."""
+    return any(
+        resolution.actions.get(str(entry.subject)) == Action.UPDATE
         for kind in (Kind.WORK, Kind.INSTANCE)
         for entry in _own_entries(resolution, kind)
     )
@@ -315,22 +326,44 @@ def _record_uri(graph: Graph, base: str) -> str:
     )
 
 
-def _plan(graph: Graph, namespace: Namespace, source: str) -> SavePlan:
-    # update_others=False as in load_cbd_files: the Other Resources a record
-    # cites are created if absent, never re-described by every record that
-    # mentions them.
-    return SavePlan.from_graph(
-        graph, namespace=namespace, mode=Ingest(update_others=False), source=source
+def _resolve(
+    graph: Graph,
+    namespace: str,
+    source: str,
+    session_maker: sessionmaker,
+    replace: bool,
+) -> Resolution:
+    """
+    What saving the graph would do now, as _save would save it. Resolving
+    writes nothing.
+    """
+    return resolve_graph(
+        session_maker,
+        graph,
+        namespace=namespace,
+        update_other_resources=False,
+        source=source,
+        replace=replace,
     )
 
 
-def _resolve(plan: SavePlan, session_maker: sessionmaker) -> Resolution:
-    """What saving the plan would do now. Resolving reads and writes nothing."""
-    with session_maker() as session:
-        try:
-            return plan.resolve(session)
-        finally:
-            session.rollback()
+def _save(
+    graph: Graph,
+    namespace: str,
+    source: str,
+    session_maker: sessionmaker,
+    replace: bool,
+) -> Resolution:
+    """
+    Save the graph, and return what the save did. update_other_resources=False
+    as in load_cbd_files: the Other Resources a record cites are created if
+    absent, never re-described by every record that mentions them. replace
+    saves the record over the Work and Instance it matches, where a save would
+    otherwise keep them.
+    """
+    bluecore_graph = BluecoreGraph(graph, namespace, source=source)
+    bluecore_graph.save(session_maker, update_other_resources=False, replace=replace)
+    return bluecore_graph.resolution
 
 
 @dataclass
@@ -393,8 +426,10 @@ def load_records(
     # tasks, and a previous run's user would otherwise get this run's versions.
     CURRENT_USER_ID.set(conf["user_uid"])
 
-    bc_url = os.environ.get("AIRFLOW_VAR_BLUECORE_URL", "https://bcld.info")
-    namespace = Namespace(bc_url if bc_url.endswith("/") else f"{bc_url}/")
+    namespace = os.environ.get("AIRFLOW_VAR_BLUECORE_URL", "https://bcld.info")
+    # checked once here, or every record would fail on it
+    if not namespace.startswith(("http://", "https://")):
+        raise MarcLoaderError(f"AIRFLOW_VAR_BLUECORE_URL isn't a URL: {namespace!r}")
     session_maker = sessionmaker(bind=get_engine(bluecore_db))
 
     with _open_reports(run_dir, conf["duplicate_report"]) as writers:
@@ -434,6 +469,7 @@ def load_records(
     logger.info(
         f"{'previewed' if dry_run else 'loaded'} {report['processed']:,} records: "
         f"{report['would_create' if dry_run else 'created']:,} new, "
+        f"{report['would_replace' if dry_run else 'replaced']:,} replaced, "
         f"{report['skipped']:,} skipped, {report['failed']:,} failed"
     )
     return report
@@ -448,7 +484,7 @@ def _load_record(
     *,
     conf: dict[str, Any],
     run_id: str,
-    namespace: Namespace,
+    namespace: str,
     session_maker: sessionmaker,
 ) -> None:
     """Load one record, filling in its row and the load's counts."""
@@ -459,17 +495,17 @@ def _load_record(
 
     base, stable = _urn_base(org, control_number, run_id, index)
     source = f"{conf['marc_file']}#{index + 1}"
+    replace = conf["duplicate_policy"] == "replace"
     graph = _convert(record, base)
-    plan = _plan(graph, namespace, source)
-    resolution = _resolve(plan, session_maker)
+    resolution = _resolve(graph, namespace, source, session_maker, replace)
     notes = []
 
     # Matching is by derivedFrom only: the record's URN, found by resolving.
     # Matching by identifier (#98's criteria) belongs here, beside it,
     # as a lookup of the graph's identifiers. A record matching more than one
     # resource should fail whatever the policy, as graph-toolbox#46 says, and
-    # an identifier match has no URN in common with the record, so replace
-    # will need bluecore-models to save onto the matched resource.
+    # an identifier match has no URN in common with the record, so replacing
+    # on one will need a way to tell the save which resource it replaces.
     if _matched(resolution):
         if writers.duplicates is not None:
             writers.duplicates.writerow(
@@ -494,29 +530,36 @@ def _load_record(
                 }
             )
             return
-        # create_new: the same record again, under an identity of its own. It
-        # keeps its stable flag: the copy is what was asked for.
-        base, _ = _urn_base(org, None, run_id, index)
-        graph = _convert(record, base)
-        plan = _plan(graph, namespace, source)
-        resolution = _resolve(plan, session_maker)
-        notes.append("already in Blue Core; loaded as a new copy")
+        if replace:
+            # the save writes over what it matched, keeping its URIs
+            notes.append("already in Blue Core")
+        else:
+            # create_new: the same record again, under an identity of its own.
+            # It keeps its stable flag: the copy is what was asked for.
+            base, _ = _urn_base(org, None, run_id, index)
+            graph = _convert(record, base)
+            resolution = _resolve(graph, namespace, source, session_maker, replace)
+            notes.append("already in Blue Core; a new copy")
 
     if not stable:
         report["unstable"] += 1
         notes.append("no stable identity (003 and 001): a reload makes another copy")
 
-    if conf["dry_run"]:
-        report["would_create"] += 1
-        status = "would create"
-    else:
-        resolution = plan.apply(session_maker)
-        report["created"] += 1
-        status = "created"
+    if not conf["dry_run"]:
+        resolution = _save(graph, namespace, source, session_maker, replace)
+    # what the save did, or would do: a replace of a record matching nothing
+    # creates it
+    key, label = {
+        (True, True): ("would_replace", "would replace"),
+        (True, False): ("would_create", "would create"),
+        (False, True): ("replaced", "replaced"),
+        (False, False): ("created", "created"),
+    }[(conf["dry_run"], _replaced(resolution))]
+    report[key] += 1
 
     row.update(
         {
-            "status": status,
+            "status": label,
             "work": _uris(resolution, Kind.WORK, stored_only=conf["dry_run"]),
             "instance": _uris(resolution, Kind.INSTANCE, stored_only=conf["dry_run"]),
             "source_uri": _record_uri(graph, base),
@@ -536,6 +579,9 @@ def summarize(report: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         "Records read": report["processed"],
         ("Records that would be created" if dry_run else "Records created"): report[
             "would_create" if dry_run else "created"
+        ],
+        ("Records that would be replaced" if dry_run else "Records replaced"): report[
+            "would_replace" if dry_run else "replaced"
         ],
         ("Records that would be skipped" if dry_run else "Records skipped"): report[
             "skipped"

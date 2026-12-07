@@ -665,7 +665,7 @@ requires-dist = [
     { name = "apache-airflow-providers-keycloak", specifier = ">=0.10.0" },
     { name = "bibframe-json", specifier = ">=0.1.0" },
     { name = "bluecore-airflow-common", specifier = ">=0.1.0" },
-    { name = "bluecore-models", specifier = ">=0.39.0" },
+    { name = "bluecore-models", specifier = ">=0.42.0" },
     { name = "boto3" },
     { name = "folio-uuid" },
     { name = "folioclient" },
