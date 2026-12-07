@@ -1,13 +1,17 @@
 from datetime import datetime
 from types import SimpleNamespace
 
+import httpx
+import pytest
 from sqlalchemy.dialects import postgresql
 
+from ils_middleware.tasks import folio_sync
 from ils_middleware.tasks.folio_sync import (
     ExportState,
     build_sync_conf,
     fetch_export_states,
     select_stale,
+    trigger_syncs,
 )
 
 URI = "https://bcld.info/instances/7922d096-9b45-4235-be9a-a89d390bee83"
@@ -173,3 +177,83 @@ def test_fetch_export_states_query(mocker):
     assert "resource_base_1.updated_at AS work_updated_at" in sql
     groups = next(v for v in compiled.params.values() if isinstance(v, list))
     assert sorted(groups) == ["/cornell", "/stanford", "cornell", "stanford"]
+
+
+PROFILE = {"id": "u1", "username": "dev_op", "email": "dev@example.com"}
+
+
+@pytest.fixture
+def operator(mocker):
+    return mocker.patch.object(folio_sync, "TriggerDagRunOperator")
+
+
+@pytest.fixture
+def user_profile(mocker):
+    return mocker.patch.object(
+        folio_sync, "get_user_profile", return_value=dict(PROFILE)
+    )
+
+
+def _http_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "http://keycloak/admin/realms/bluecore/users/u1")
+    return httpx.HTTPStatusError(
+        "error", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+def test_trigger_syncs_dry_run_triggers_nothing(operator, user_profile):
+    states = [_state(instance_uri=f"{URI}-1"), _state(instance_uri=f"{URI}-2")]
+
+    result = trigger_syncs(states, True, {})
+
+    operator.assert_not_called()
+    user_profile.assert_not_called()
+    assert result == {
+        "dry_run": True,
+        "triggered": [f"{URI}-1", f"{URI}-2"],
+        "skipped": [],
+    }
+
+
+def test_trigger_syncs_triggers_group_dag(operator, user_profile):
+    state = _state(target_identifier="in002")
+    context = {"ti": "context"}
+
+    result = trigger_syncs([state], False, context)
+
+    user_profile.assert_called_once_with(state.keycloak_user_id)
+    operator.assert_called_once()
+    kwargs = operator.call_args.kwargs
+    assert kwargs["trigger_dag_id"] == "stanford"
+    assert kwargs["conf"] == build_sync_conf(state, PROFILE)
+    operator.return_value.execute.assert_called_once_with(context)
+    assert result == {"dry_run": False, "triggered": [URI], "skipped": []}
+
+
+def test_trigger_syncs_unique_task_ids(operator, user_profile):
+    states = [_state(instance_uri=f"{URI}-1"), _state(instance_uri=f"{URI}-2")]
+
+    trigger_syncs(states, False, {})
+
+    task_ids = [c.kwargs["task_id"] for c in operator.call_args_list]
+    assert len(set(task_ids)) == 2
+
+
+def test_trigger_syncs_skips_missing_exporter(operator, user_profile):
+    user_profile.side_effect = [_http_error(404), dict(PROFILE)]
+    states = [_state(instance_uri=f"{URI}-1"), _state(instance_uri=f"{URI}-2")]
+
+    result = trigger_syncs(states, False, {})
+
+    assert result["skipped"] == [f"{URI}-1"]
+    assert result["triggered"] == [f"{URI}-2"]
+    operator.assert_called_once()
+
+
+def test_trigger_syncs_other_http_error_raises(operator, user_profile):
+    user_profile.side_effect = _http_error(500)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        trigger_syncs([_state()], False, {})
+
+    operator.assert_not_called()

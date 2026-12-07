@@ -1,12 +1,19 @@
 """Re-sends Instances to FOLIO when they're edited after their last export."""
 
 import dataclasses
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 
+import httpx
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 from bluecore_models.models import Instance, InstanceExport, Work
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
+
+from ils_middleware.tasks.keycloak import get_user_profile
+
+logger = logging.getLogger(__name__)
 
 FOLIO_GROUPS: tuple[str, ...] = ("stanford", "cornell")
 
@@ -95,3 +102,35 @@ def build_sync_conf(state: ExportState, user_profile: dict) -> dict:
             "user": user,
         }
     }
+
+
+def trigger_syncs(states: list[ExportState], dry_run: bool, context) -> dict:
+    """
+    Triggers the institution's DAG for each stale export, as the user who last
+    exported it. Skips users missing from Keycloak.
+    """
+    report: dict = {"dry_run": dry_run, "triggered": [], "skipped": []}
+    for n, state in enumerate(states):
+        if dry_run:
+            logger.info(f"Dry run: would sync {state.instance_uri} to {state.group}")
+            report["triggered"].append(state.instance_uri)
+            continue
+        try:
+            user_profile = get_user_profile(state.keycloak_user_id)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            logger.warning(
+                f"Skipping {state.instance_uri}: exporting user "
+                f"{state.keycloak_user_id} no longer exists in Keycloak"
+            )
+            report["skipped"].append(state.instance_uri)
+            continue
+        logger.info(f"Syncing {state.instance_uri} to {state.group}")
+        TriggerDagRunOperator(
+            task_id=f"sync-{state.group}-{n}",
+            trigger_dag_id=state.group,
+            conf=build_sync_conf(state, user_profile),
+        ).execute(context)
+        report["triggered"].append(state.instance_uri)
+    return report
