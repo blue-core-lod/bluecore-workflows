@@ -1,6 +1,6 @@
 [project]
 name = "bluecore-workflows"
-version = "1.7.0"
+version = "1.7.1"
 description = "Blue Core Workflows using Apache Airflow"
 readme = "README.md"
 requires-python = "==3.12.*"
