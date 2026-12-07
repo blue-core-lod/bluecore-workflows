@@ -2,15 +2,22 @@
 Tests for ils_middleware.tasks.marc_loader, the work behind the marc_loader DAG.
 The MARC files are built in each test from pymarc records, so a test shows the
 003 and 001 it depends on. The database is stubbed, as in test_bulk_update:
-SavePlan.resolve and SavePlan.apply are what these tests control.
+resolve_graph and BluecoreGraph.save are what these tests control.
 """
 
 import csv
+import inspect
 import types
 
 import pymarc
 import pytest
-from bluecore_models.bluecore_graph import Action, Kind, Role
+from bluecore_models.bluecore_graph import (
+    Action,
+    BluecoreGraph,
+    Kind,
+    Role,
+    resolve_graph,
+)
 from rdflib import BNode, URIRef
 
 from ils_middleware.tasks import marc_loader
@@ -23,6 +30,7 @@ from ils_middleware.tasks.marc_loader import (
     check_conf,
     load_records,
     scan,
+    summarize,
 )
 
 RUN_ID = "toolbox__20261130T120000_abc123"
@@ -118,10 +126,15 @@ def test_check_conf_needs_a_file():
         check_conf(conf(marc_file=""))
 
 
-@pytest.mark.parametrize("policy", ["replace", "export_only"])
-def test_check_conf_refuses_unsupported_policies(policy):
+def test_check_conf_accepts_replace():
+    assert check_conf(conf(duplicate_policy="replace"))["duplicate_policy"] == (
+        "replace"
+    )
+
+
+def test_check_conf_refuses_export_only():
     with pytest.raises(MarcLoaderError, match="not supported yet"):
-        check_conf(conf(duplicate_policy=policy, export_to_lsp=True))
+        check_conf(conf(duplicate_policy="export_only", export_to_lsp=True))
 
 
 def test_check_conf_refuses_an_unknown_policy():
@@ -303,28 +316,60 @@ def resolution(actions):
 @pytest.fixture
 def plans(mocker):
     """
-    Stub the database and SavePlan. A test sets plans.resolved to the actions
-    resolving returns, record by record, and reads plans.graphs for what was
-    planned and plans.applied for what was saved.
+    Stub the database, resolve_graph and BluecoreGraph. A test sets
+    plans.resolved to the actions each graph resolves to, graph by graph, and
+    reads plans.graphs for what was resolved, plans.applied for what was saved,
+    and plans.calls for the arguments of each, checked against the real
+    signatures.
     """
     mocker.patch("ils_middleware.tasks.marc_loader.get_engine")
     mocker.patch("ils_middleware.tasks.marc_loader.sessionmaker")
-    state = types.SimpleNamespace(resolved=[], graphs=[], applied=[])
+    state = types.SimpleNamespace(resolved=[], graphs=[], applied=[], calls=[])
+    # a graph's save does what resolving it said it would
+    actions = {}
 
-    def from_graph(graph, namespace, mode, source=None):
+    def actions_for(graph):
+        if id(graph) not in actions:
+            actions[id(graph)] = (
+                state.resolved.pop(0) if state.resolved else (Action.INSERT,) * 2
+            )
+        return actions[id(graph)]
+
+    def called(name, function, *args, **kwargs):
+        bound = inspect.signature(function).bind(*args, **kwargs)
+        bound.apply_defaults()
+        state.calls.append((name, bound.arguments))
+        return bound.arguments
+
+    def resolving(*args, **kwargs):
+        graph = called("resolve", resolve_graph, *args, **kwargs)["graph"]
         state.graphs.append(graph)
-        actions = state.resolved.pop(0) if state.resolved else (Action.INSERT,) * 2
-        plan = mocker.Mock()
-        plan.resolve.return_value = resolution(actions)
-        plan.apply.side_effect = lambda session_maker: (
-            state.applied.append(graph) or resolution(actions)
-        )
-        return plan
+        return resolution(actions_for(graph))
+
+    class Saving:
+        def __init__(self, *args, **kwargs):
+            self.graph = called("init", BluecoreGraph, *args, **kwargs)["graph"]
+            self.resolution = None
+
+        def save(self, *args, **kwargs):
+            called("save", BluecoreGraph.save, self, *args, **kwargs)
+            state.applied.append(self.graph)
+            self.resolution = resolution(actions_for(self.graph))
 
     mocker.patch(
-        "ils_middleware.tasks.marc_loader.SavePlan.from_graph", side_effect=from_graph
+        "ils_middleware.tasks.marc_loader.resolve_graph", side_effect=resolving
     )
+    mocker.patch("ils_middleware.tasks.marc_loader.BluecoreGraph", Saving)
     return state
+
+
+def replaces(plans):
+    """Each resolve and save, and whether it replaced."""
+    return [
+        (name, arguments["replace"])
+        for name, arguments in plans.calls
+        if name != "init"
+    ]
 
 
 def load(path, run_dir, **overrides):
@@ -390,6 +435,38 @@ def test_load_records_saves(marc_file, plans, tmp_path):
     assert (row["work"], row["instance"]) == (WORK, INSTANCE)
 
 
+def test_load_records_saves_with_the_loaders_options(
+    marc_file, plans, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AIRFLOW_VAR_BLUECORE_URL", "https://bluecore.example.edu")
+    path = marc_file([record("92005291", "DLC")])
+
+    load(path, tmp_path, dry_run=False)
+
+    resolved, init, saved = (arguments for _, arguments in plans.calls)
+    for arguments in (resolved, init):
+        assert arguments["namespace"] == "https://bluecore.example.edu"
+        assert arguments["source"] == f"{path}#1"
+    # Other Resources are only created, never re-described, by every record
+    for arguments in (resolved, saved):
+        assert arguments["update_other_resources"] is False
+        assert arguments["primary_class"] is None
+
+
+@pytest.mark.parametrize("url", ["", "bcld.info"])
+def test_load_records_refuses_a_bluecore_url_that_isnt_one(
+    marc_file, plans, tmp_path, monkeypatch, url
+):
+    monkeypatch.setenv("AIRFLOW_VAR_BLUECORE_URL", url)
+    path = marc_file([record("92005291", "DLC")])
+
+    with pytest.raises(MarcLoaderError, match="AIRFLOW_VAR_BLUECORE_URL"):
+        load(path, tmp_path, dry_run=False)
+
+    assert plans.calls == []
+    assert not (tmp_path / "import.csv").exists()
+
+
 def test_load_records_skips_a_match(marc_file, plans, tmp_path):
     path = marc_file([record("92005291", "DLC")])
     plans.resolved = [(Action.KEEP, Action.KEEP)]
@@ -425,7 +502,7 @@ def test_load_records_create_new_gives_a_match_a_new_identity(
     report = load(path, tmp_path, dry_run=False, duplicate_policy="create_new")
 
     assert report["created"] == 1
-    # planned twice: as itself, and again under a per-load identity
+    # resolved twice: as itself, and again under a per-load identity
     first, second = plans.graphs
     assert "urn:x-marc-bibframe:DLC:92005291#Work" in subjects(first)
     assert "urn:x-marc-bibframe:DLC:92005291#Work" not in subjects(second)
@@ -434,9 +511,77 @@ def test_load_records_create_new_gives_a_match_a_new_identity(
     assert plans.applied == [second]
     [row] = rows(tmp_path)
     assert row["status"] == "created"
-    assert row["note"] == "already in Blue Core; loaded as a new copy"
+    assert row["note"] == "already in Blue Core; a new copy"
     # the record has a 003 and 001: making a copy is what create_new asked for
     assert report["unstable"] == 0
+
+
+def test_load_records_replaces_a_match(marc_file, plans, tmp_path):
+    path = marc_file([record("92005291", "DLC")])
+    plans.resolved = [(Action.UPDATE, Action.UPDATE)]
+
+    report = load(path, tmp_path, dry_run=False, duplicate_policy="replace")
+
+    assert (report["replaced"], report["created"], report["skipped"]) == (1, 0, 0)
+    # resolved and saved, both to replace: the same graph, so the same URIs
+    assert replaces(plans) == [("resolve", True), ("save", True)]
+    assert plans.applied == plans.graphs
+    [row] = rows(tmp_path)
+    assert row["status"] == "replaced"
+    assert (row["work"], row["instance"]) == (WORK, INSTANCE)
+    assert row["note"] == "already in Blue Core"
+
+
+def test_load_records_dry_run_reports_what_it_would_replace(marc_file, plans, tmp_path):
+    path = marc_file([record("92005291", "DLC")])
+    plans.resolved = [(Action.UPDATE, Action.UPDATE)]
+
+    report = load(path, tmp_path, duplicate_policy="replace", duplicate_report=True)
+
+    assert (report["would_replace"], report["replaced"]) == (1, 0)
+    assert plans.applied == []
+    [row] = rows(tmp_path)
+    assert row["status"] == "would replace"
+    assert (row["work"], row["instance"]) == (WORK, INSTANCE)
+    # the note reads true in a dry run too: the status says what was done
+    assert row["note"] == "already in Blue Core"
+    [duplicate] = rows(tmp_path, "duplicates")
+    assert duplicate["note"] == "replace"
+
+
+def test_load_records_replace_creates_a_record_it_doesnt_match(
+    marc_file, plans, tmp_path
+):
+    path = marc_file([record("92005291", "DLC")])
+
+    report = load(path, tmp_path, dry_run=False, duplicate_policy="replace")
+
+    assert (report["created"], report["replaced"]) == (1, 0)
+    assert rows(tmp_path)[0]["status"] == "created"
+
+
+@pytest.mark.parametrize("policy", ["skip_report", "create_new"])
+def test_load_records_replaces_only_when_asked(marc_file, plans, tmp_path, policy):
+    path = marc_file([record("92005291", "DLC")])
+
+    load(path, tmp_path, duplicate_policy=policy)
+
+    assert replaces(plans) == [("resolve", False)]
+
+
+@pytest.mark.parametrize(
+    "dry_run, label",
+    [(True, "Records that would be replaced"), (False, "Records replaced")],
+)
+def test_summarize_counts_replaced_records(marc_file, plans, tmp_path, dry_run, label):
+    path = marc_file([record("92005291", "DLC")])
+    plans.resolved = [(Action.UPDATE, Action.UPDATE)]
+
+    summary, _ = summarize(
+        load(path, tmp_path, dry_run=dry_run, duplicate_policy="replace")
+    )
+
+    assert summary[label] == 1
 
 
 def test_load_records_flags_a_record_without_an_001(marc_file, plans, tmp_path):

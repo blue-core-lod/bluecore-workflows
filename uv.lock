@@ -601,7 +601,7 @@ wheels = [
 
 [[package]]
 name = "bluecore-models"
-version = "0.39.2"
+version = "0.42.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "alembic" },
@@ -612,9 +612,9 @@ dependencies = [
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e4/9c/a3d6f8cacd54c765e48132c24ae63da3270d0f52614b52c3c53a74ce8220/bluecore_models-0.39.2.tar.gz", hash = "sha256:2bea4180c1c271e73296d5b7ce9c11441c2a07158aa52fcee00f33b28e0f3f67", size = 289084, upload-time = "2026-11-23T21:11:44.852Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/29/da/90ccf6968f869b613e27506691a536e5bf8b6527663de795d55285b5594b/bluecore_models-0.42.0.tar.gz", hash = "sha256:90996ec2999be71c57d767581a6fde035d1b21be3d6f7bbcea3d64ac105af8bc", size = 299590, upload-time = "2026-12-07T21:31:24.754Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/53/60/d8e87e26d7379141e9b5507046f64ef28bc1aa557db4e0de98391cc92bef/bluecore_models-0.39.2-py3-none-any.whl", hash = "sha256:bc3dd94db0c104d08eaac7c7fe3a4abe25dda5f6633b58656193dd0b72181f7f", size = 96548, upload-time = "2026-11-23T21:11:43.783Z" },
+    { url = "https://files.pythonhosted.org/packages/79/47/ecaa2f4880d277084ae5a52b629e8a3d9375e5b361251327556c4194d4a7/bluecore_models-0.42.0-py3-none-any.whl", hash = "sha256:36f889a9790879b6695ccd6c56fad1bc6aa89307ad3b9b2b2f795c58416fb62a", size = 102165, upload-time = "2026-12-07T21:31:23.381Z" },
 ]
 
 [[package]]
@@ -664,7 +664,7 @@ requires-dist = [
     { name = "apache-airflow-providers-keycloak", specifier = ">=0.10.0" },
     { name = "bibframe-json", specifier = ">=0.1.0" },
     { name = "bluecore-airflow-common", specifier = ">=0.1.0" },
-    { name = "bluecore-models", specifier = ">=0.39.0" },
+    { name = "bluecore-models", specifier = ">=0.42.0" },
     { name = "boto3" },
     { name = "folio-uuid" },
     { name = "folioclient" },

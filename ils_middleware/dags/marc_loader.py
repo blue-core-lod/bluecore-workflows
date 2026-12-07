@@ -26,8 +26,10 @@ and its options are the Toolbox's job options.
   nothing.
 - **duplicate_policy** is what happens to a record already in Blue Core:
   `skip_report` leaves it alone and reports it, `create_new` loads it again as
-  a new copy. `replace` and `export_only` are not supported yet, nor is
-  **export_to_lsp**.
+  a new copy, and `replace` saves it over the Work and Instance it matched,
+  keeping their URIs. Replacing overwrites whatever was edited in Blue Core
+  since; the resources' versions keep what it replaced. `export_only` is not
+  supported yet, nor is **export_to_lsp**.
 - **duplicate_report** also writes `duplicates.csv`, the records found in Blue
   Core.
 - **org_code** (optional, not sent by the Toolbox yet) names the organization
