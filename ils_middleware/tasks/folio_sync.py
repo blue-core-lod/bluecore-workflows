@@ -4,6 +4,10 @@ import dataclasses
 from dataclasses import dataclass
 from datetime import datetime
 
+from bluecore_models.models import Instance, InstanceExport, Work
+from sqlalchemy import select
+from sqlalchemy.orm import Session, aliased
+
 FOLIO_GROUPS: tuple[str, ...] = ("stanford", "cornell")
 
 
@@ -24,6 +28,38 @@ class ExportState:
         if self.work_updated_at is None:
             return self.instance_updated_at
         return max(self.instance_updated_at, self.work_updated_at)
+
+
+def fetch_export_states(session: Session) -> list[ExportState]:
+    """Every FOLIO export of an Instance that still exists, with its last edit times."""
+    work = aliased(Work, flat=True)
+    groups = [*FOLIO_GROUPS, *(f"/{group}" for group in FOLIO_GROUPS)]
+    statement = (
+        select(
+            InstanceExport.instance_uri.label("instance_uri"),
+            InstanceExport.keycloak_group.label("keycloak_group"),
+            InstanceExport.target_identifier.label("target_identifier"),
+            InstanceExport.keycloak_user_id.label("keycloak_user_id"),
+            InstanceExport.exported_at.label("exported_at"),
+            Instance.updated_at.label("instance_updated_at"),
+            work.updated_at.label("work_updated_at"),
+        )
+        .join(Instance, InstanceExport.instance_id == Instance.id)
+        .outerjoin(work, Instance.work_id == work.id)
+        .where(InstanceExport.keycloak_group.in_(groups))
+    )
+    return [
+        ExportState(
+            instance_uri=row.instance_uri,
+            group=row.keycloak_group,
+            target_identifier=row.target_identifier,
+            keycloak_user_id=row.keycloak_user_id,
+            exported_at=row.exported_at,
+            instance_updated_at=row.instance_updated_at,
+            work_updated_at=row.work_updated_at,
+        )
+        for row in session.execute(statement).all()
+    ]
 
 
 def select_stale(states: list[ExportState], max_records: int) -> list[ExportState]:

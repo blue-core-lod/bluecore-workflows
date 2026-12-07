@@ -1,8 +1,12 @@
 from datetime import datetime
+from types import SimpleNamespace
+
+from sqlalchemy.dialects import postgresql
 
 from ils_middleware.tasks.folio_sync import (
     ExportState,
     build_sync_conf,
+    fetch_export_states,
     select_stale,
 )
 
@@ -117,3 +121,55 @@ def test_build_sync_conf_without_hrid():
     conf = build_sync_conf(_state(target_identifier=None), {"id": "u1"})
 
     assert conf["message"]["local_id"] is None
+
+
+def _session_returning(mocker, *rows):
+    session = mocker.MagicMock()
+    session.execute.return_value.all.return_value = list(rows)
+    return session
+
+
+def test_fetch_export_states_maps_rows(mocker):
+    row = SimpleNamespace(
+        instance_uri=URI,
+        keycloak_group="/stanford",
+        target_identifier="in000780",
+        keycloak_user_id="u1",
+        exported_at=_at(12),
+        instance_updated_at=_at(13),
+        work_updated_at=None,
+    )
+
+    states = fetch_export_states(_session_returning(mocker, row))
+
+    assert states == [
+        ExportState(
+            instance_uri=URI,
+            group="/stanford",
+            target_identifier="in000780",
+            keycloak_user_id="u1",
+            exported_at=_at(12),
+            instance_updated_at=_at(13),
+            work_updated_at=None,
+        )
+    ]
+
+
+def test_fetch_export_states_query(mocker):
+    session = _session_returning(mocker)
+
+    fetch_export_states(session)
+
+    statement = session.execute.call_args.args[0]
+    compiled = statement.compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    # exports of deleted Instances drop out; Instances without a Work stay
+    assert (
+        "FROM instance_exports JOIN (resource_base JOIN instances "
+        "ON resource_base.id = instances.id) "
+        "ON instance_exports.instance_id = instances.id"
+    ) in sql
+    assert "LEFT OUTER JOIN (resource_base AS resource_base_1 JOIN works" in sql
+    assert "resource_base_1.updated_at AS work_updated_at" in sql
+    groups = next(v for v in compiled.params.values() if isinstance(v, list))
+    assert sorted(groups) == ["/cornell", "/stanford", "cornell", "stanford"]
