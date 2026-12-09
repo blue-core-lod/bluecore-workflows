@@ -600,6 +600,20 @@ wheels = [
 ]
 
 [[package]]
+name = "bluecore-graph-toolbox"
+version = "2.1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "apache-airflow" },
+    { name = "bluecore-airflow-common" },
+    { name = "jinja2" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/51/7c/3fd80b3ea6185582c1f30a971e369fdb6e2e83bacfcbbee7ea9f0d5b4f3e/bluecore_graph_toolbox-2.1.1.tar.gz", hash = "sha256:309d1768489f95f46beba43a7710a13950300e32fe929fd45ec42f315516d2f8", size = 25656, upload-time = "2026-11-30T16:47:49.004Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4e/ca/c7c976f88fc12b6f7755b6c46aa3c6c72ca434a3507951ee32f0ba9d025d/bluecore_graph_toolbox-2.1.1-py3-none-any.whl", hash = "sha256:ba57a8fb5dbd8f1a1761051d0381bc1497e224e4b7ed325bd2342dc4d4c029cf", size = 23134, upload-time = "2026-11-30T16:47:47.984Z" },
+]
+
+[[package]]
 name = "bluecore-models"
 version = "0.42.0"
 source = { registry = "https://pypi.org/simple" }
@@ -627,6 +641,7 @@ dependencies = [
     { name = "apache-airflow-providers-keycloak" },
     { name = "bibframe-json" },
     { name = "bluecore-airflow-common" },
+    { name = "bluecore-graph-toolbox" },
     { name = "bluecore-models" },
     { name = "boto3" },
     { name = "folio-uuid" },
@@ -665,6 +680,7 @@ requires-dist = [
     { name = "apache-airflow-providers-keycloak", specifier = ">=0.10.0" },
     { name = "bibframe-json", specifier = ">=0.1.0" },
     { name = "bluecore-airflow-common", specifier = ">=0.1.0" },
+    { name = "bluecore-graph-toolbox", specifier = ">=2.1.1" },
     { name = "bluecore-models", specifier = ">=0.42.0" },
     { name = "boto3" },
     { name = "folio-uuid" },
