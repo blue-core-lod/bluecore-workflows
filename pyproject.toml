@@ -1,6 +1,6 @@
 [project]
 name = "bluecore-workflows"
-version = "1.7.1"
+version = "1.8.0"
 description = "Blue Core Workflows using Apache Airflow"
 readme = "README.md"
 requires-python = "==3.12.*"
@@ -13,7 +13,7 @@ dependencies = [
   "bibframe-json>=0.1.0",
   "bibframe-json>=0.1.0",
   "bluecore-airflow-common>=0.1.0",
-  "bluecore-graph-toolbox>=2.1.1",
+  "bluecore-graph-toolbox>=2.2.1",
   "bluecore-models>=0.42.0",
   "boto3",
   "folio-uuid",
