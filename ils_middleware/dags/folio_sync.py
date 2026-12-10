@@ -23,7 +23,6 @@ DATETIME_FIELDS = (
     "exported_at",
     "instance_updated_at",
     "work_updated_at",
-    "exported_version_at",
 )
 
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import httpx
-from bluecore_models.models import Instance, InstanceExport, Version, Work
+from bluecore_models.models import Instance, InstanceExport, Work
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
@@ -29,10 +29,6 @@ class ExportState:
     exported_at: datetime
     instance_updated_at: datetime
     work_updated_at: datetime | None
-    # When the exported Version was saved. An edit made while an export runs
-    # is later than this but earlier than exported_at, which is recorded
-    # after FOLIO accepts the record.
-    exported_version_at: datetime | None = None
 
     @property
     def last_edited_at(self) -> datetime:
@@ -42,12 +38,11 @@ class ExportState:
 
     @property
     def is_stale(self) -> bool:
-        instance_exported_at = self.exported_version_at or self.exported_at
-        if self.instance_updated_at > instance_exported_at:
-            return True
-        return self.work_updated_at is not None and (
-            self.work_updated_at > self.exported_at
-        )
+        """
+        Edited after the export was recorded. An edit saved during that export
+        is missed until the next edit.
+        """
+        return self.last_edited_at > self.exported_at
 
 
 def fetch_export_states(session: Session) -> list[ExportState]:
@@ -63,11 +58,9 @@ def fetch_export_states(session: Session) -> list[ExportState]:
             InstanceExport.exported_at.label("exported_at"),
             Instance.updated_at.label("instance_updated_at"),
             work.updated_at.label("work_updated_at"),
-            Version.created_at.label("exported_version_at"),
         )
         .join(Instance, InstanceExport.instance_id == Instance.id)
         .outerjoin(work, Instance.work_id == work.id)
-        .outerjoin(Version, InstanceExport.version_id == Version.id)
         .where(InstanceExport.keycloak_group.in_(groups))
     )
     return [
@@ -79,7 +72,6 @@ def fetch_export_states(session: Session) -> list[ExportState]:
             exported_at=row.exported_at,
             instance_updated_at=row.instance_updated_at,
             work_updated_at=row.work_updated_at,
-            exported_version_at=row.exported_version_at,
         )
         for row in session.execute(statement).all()
     ]

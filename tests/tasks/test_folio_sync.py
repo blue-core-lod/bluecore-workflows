@@ -1,5 +1,6 @@
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -23,7 +24,7 @@ def _at(hour: int, minute: int = 0) -> datetime:
 
 
 def _state(**overrides) -> ExportState:
-    values = {
+    values: dict[str, Any] = {
         "instance_uri": URI,
         "group": "stanford",
         "target_identifier": "in000780",
@@ -111,16 +112,12 @@ def test_oldest_edits_first():
     ]
 
 
-def test_instance_edited_during_export_is_stale():
-    # the export fetched the 11:00 version; an edit at 11:30 landed before
-    # the export was recorded at 12:00, so FOLIO has the older version
-    state = _state(exported_version_at=_at(11), instance_updated_at=_at(11, 30))
-
-    assert select_stale([state]) == [state]
-
-
-def test_exported_version_still_current_is_not_stale():
-    state = _state(exported_version_at=_at(11), instance_updated_at=_at(11))
+def test_saved_before_export_is_not_stale():
+    state = _state(
+        instance_updated_at=datetime(2026, 12, 8, 19, 56, 55, 837377),
+        work_updated_at=datetime(2026, 12, 8, 19, 56, 55, 837374),
+        exported_at=datetime(2026, 12, 8, 20, 0, 39),
+    )
 
     assert select_stale([state]) == []
 
@@ -161,7 +158,6 @@ def test_fetch_export_states_maps_rows(mocker):
         exported_at=_at(12),
         instance_updated_at=_at(13),
         work_updated_at=None,
-        exported_version_at=_at(11),
     )
 
     states = fetch_export_states(_session_returning(mocker, row))
@@ -175,7 +171,6 @@ def test_fetch_export_states_maps_rows(mocker):
             exported_at=_at(12),
             instance_updated_at=_at(13),
             work_updated_at=None,
-            exported_version_at=_at(11),
         )
     ]
 
@@ -196,10 +191,7 @@ def test_fetch_export_states_query(mocker):
     ) in sql
     assert "LEFT OUTER JOIN (resource_base AS resource_base_1 JOIN works" in sql
     assert "resource_base_1.updated_at AS work_updated_at" in sql
-    assert (
-        "LEFT OUTER JOIN versions ON instance_exports.version_id = versions.id"
-    ) in sql
-    assert "versions.created_at AS exported_version_at" in sql
+    assert "versions" not in sql
     groups = next(v for v in compiled.params.values() if isinstance(v, list))
     assert sorted(groups) == ["/cornell", "/stanford", "cornell", "stanford"]
 

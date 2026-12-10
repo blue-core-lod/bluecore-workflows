@@ -78,7 +78,6 @@ def test_folio_sync_xcom_round_trip(mock_variable):
         exported_at=datetime(2026, 12, 1, 12),
         instance_updated_at=datetime(2026, 12, 1, 13),
         work_updated_at=None,
-        exported_version_at=datetime(2026, 12, 1, 11),
     )
 
     assert module._from_xcom(module._to_xcom(state)) == state
