@@ -1,10 +1,14 @@
 
-# ILS Middleware
+# Blue Core Workflows 
 
 Minimal viable product (MVP) for using [Apache Airflow][AF] to manage Blue Core workflows
 that interact with institutional integrated library systems (ILS) and/or
 library services platform (LSP). Currently there are Directed Acyclic Graphs (DAG)
-for Stanford and Cornell Sinopia-to-ILS/LSP workflows. Alma users with the Linked Data API enabled can use the Alma DAG for connecting Sinopia to Alma.
+for Stanford and Cornell Sinopia-to-ILS/LSP workflows. Alma users with the Linked Data API 
+enabled can use the Alma DAG for connecting Sinopia to Alma.
+
+Dependency updates Github Actions are run on Sundays that generates a PR needing manual approval 
+that is done on Mondays immediately followed by deployment to the three Blue Core environments.
 
 ---
 
